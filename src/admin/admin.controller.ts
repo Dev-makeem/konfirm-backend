@@ -674,11 +674,15 @@ export class AdminController {
   // --- Exchange rate ---
 
   @Get('exchange-rate/live')
-  @ApiOperation({ summary: 'Live exchange rates', description: 'Current XLM and EURC to USD rates used for fee math.' })
-  @ApiResponse({ status: 200, description: 'Live exchange rate object.' })
+  @ApiOperation({
+    summary: 'Live exchange rates',
+    description:
+      'Display-only live XLM/USDC and EURC/USDC mid rates from Horizon order books. Not used to convert payments.',
+  })
+  @ApiResponse({ status: 200, description: '{ xlm, eurc } live rate objects, each { rate, reachable }.' })
   @ApiResponse({ status: 401, description: 'Not authenticated as admin.' })
   getLiveExchangeRate() {
-    return this.exchangeRate.liveXlmUsdcRate();
+    return this.exchangeRate.liveRates();
   }
 
   @Get('exchange-rate/conversions')
