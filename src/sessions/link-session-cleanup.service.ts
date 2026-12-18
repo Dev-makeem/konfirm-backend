@@ -1,6 +1,7 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { Cron } from '@nestjs/schedule';
 import { pool } from '../db/pool';
+import { runCronJob } from '../observability/cron-job';
 
 // A link_sessions row is written on every public reserve call, including ones
 // that are never paid (page reloads, bots, abandoned checkouts). 30 days is
@@ -22,8 +23,8 @@ export class LinkSessionCleanupService {
   // replicas are harmless.
   @Cron('30 3 * * *')
   async sweep(): Promise<number> {
-    let total = 0;
-    try {
+    const pruned = await runCronJob('link-session-cleanup', this.logger, async () => {
+      let total = 0;
       for (;;) {
         const { rowCount } = await pool.query(
           `DELETE FROM link_sessions
@@ -45,11 +46,8 @@ export class LinkSessionCleanupService {
       if (total > 0) {
         this.logger.log(`pruned ${total} expired unpaid link_sessions`);
       }
-    } catch (err) {
-      this.logger.error(
-        `link session cleanup failed: ${err instanceof Error ? err.message : String(err)}`,
-      );
-    }
-    return total;
+      return total;
+    });
+    return pruned ?? 0;
   }
 }
