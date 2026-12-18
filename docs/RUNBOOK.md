@@ -50,23 +50,32 @@ disaster recovery (i.e., restoring over a genuinely corrupted `konfirm_dev`).
 ## 3. Compliance check (Soroban contract call) failing
 
 **What it looks like:** server logs show `[compliance] on-chain check unreachable, failing open`,
-repeatedly, in `payments.service.ts`. Checkout keeps working — that's the point of failing open — but
-every payer is passing screening only because the check itself couldn't run, not because they were
-actually cleared.
+repeatedly, in `src/common/onchain-compliance.ts` (called from `payments.service.ts` and `x402.service.ts`).
+Checkout keeps working — that's the point of failing open — but every payer is passing screening only
+because the check itself couldn't run, not because they were actually cleared.
 
-**This already happened** — the `stellar` CLI's underlying Soroban RPC call failed with `client error
-(Connect)` during the same Horizon outage above, since both point at the same testnet infrastructure.
+**This already happened** — the compliance Soroban RPC call failed with `client error (Connect)` during
+the same Horizon outage above, since both point at the same testnet infrastructure.
 
-**Diagnose:**
+**Diagnose:** the app calls `is_allowed` over Soroban RPC (simulate-only) from `src/common/onchain-compliance.ts`,
+and the reconciler does the same from `reconciler/src/compliance.rs`. Both read the contract ID from
+`COMPLIANCE_CONTRACT_ID` (default: the testnet preset in `src/common/stellar-network.ts`). Confirm which ID
+the environment is using before probing it:
 ```bash
-stellar contract invoke --id CDDVLE2DZQAYFY3Z2Z74TUNNPC4ROUACSBXOB2P64IT75EZFAQXSRSXY \
+echo "$COMPLIANCE_CONTRACT_ID"
+```
+Then, optionally, check the contract directly with the stellar CLI as a manual tool (the app does not use
+the CLI). Use the configured ID, never a hardcoded one:
+```bash
+stellar contract invoke --id "$COMPLIANCE_CONTRACT_ID" \
   --source deployer --network testnet -- is_allowed --addr GBXBABMFZIJPTOFI6STUXA2FMEXDBB4URBD3VS5XDHKMFHGLJZ5WPQBB
 ```
-If this hangs or errors outside of the app entirely, it's the same upstream issue as #1.
+If this hangs or errors outside of the app entirely, it's the same upstream issue as #1. If the
+app's warning fires but this probe answers normally, check that the env var matches the intended contract.
 
-**Respond:** Same as #1 if it's an RPC outage. If the CLI itself is missing or misconfigured (not
-installed, wrong `deployer` identity) rather than a network issue, `grep` the exact error — a
-`command not found` versus a `client error` are different problems with the same symptom.
+**Respond:** Same as #1 if it's an RPC outage. If the RPC is healthy but the check still fails open, look at
+the exact error in the `[compliance] on-chain check unreachable` log line, and check the contract ID the
+process is actually using.
 
 **This is a fail-open system by design** — the tradeoff documented in the README is that an
 unreachable compliance check never blocks a real payer, at the cost of screening not actually running
