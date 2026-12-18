@@ -370,6 +370,19 @@ async fn watch_merchant_supervised(store: Store, merchant_id: Uuid, merchant_add
     }
 }
 
+// Horizon's per-account feed mixes every asset-moving op. A payment counts
+// only if it lands in the merchant's account. Path payments (the payer
+// sends a different asset and the destination receives an exact amount)
+// report the destination leg in `to`/`amount`/`asset_*`, so they reuse the
+// same pipeline as a plain payment. Outgoing ops and non-payment ops
+// (create_account, account_merge, ...) are skipped.
+fn is_payment_to_merchant(op: &horizon::PaymentOp, merchant_address: &str) -> bool {
+    matches!(
+        op.op_type.as_str(),
+        "payment" | "path_payment_strict_send" | "path_payment_strict_receive"
+    ) && op.to.as_deref() == Some(merchant_address)
+}
+
 // One polling pass for one merchant: fetch whatever's new since `cursor`,
 // process each payment op, advance and persist `cursor` via `cursor_key` as
 // each op is handled. Extracted so watch() (bounded, single merchant) and
@@ -396,8 +409,12 @@ async fn poll_once(
     let mut eurc_usdc_rate: Option<rust_decimal::Decimal> = None;
 
     for op in &ops {
-        if op.op_type != "payment" {
+        if !is_payment_to_merchant(op, merchant_address) {
             *cursor = op.paging_token.clone();
+            // Persisted here too, not only after a matched payment: a batch
+            // of nothing but skipped ops would otherwise never advance the
+            // stored cursor, so the same ops are re-fetched after a restart.
+            cursor_key.set(store, cursor).await?;
             continue;
         }
 
@@ -692,6 +709,43 @@ async fn await_pending_checks(pending_checks: Vec<tokio::task::JoinHandle<()>>) 
         if let Err(err) = handle.await {
             tracing::warn!(error = %err, "a background compliance check task panicked");
         }
+    }
+}
+
+#[cfg(test)]
+mod payment_predicate_tests {
+    use super::{is_payment_to_merchant, horizon::PaymentOp};
+
+    const MERCHANT: &str = "GMERCHANT";
+
+    fn op(op_type: &str, from: &str, to: &str) -> PaymentOp {
+        let body = format!(
+            r#"{{"id":"1","paging_token":"1","type":"{op_type}","transaction_hash":"abc","from":"{from}","to":"{to}","amount":"1.0000000"}}"#
+        );
+        serde_json::from_str(&body).unwrap()
+    }
+
+    #[test]
+    fn plain_payment_to_merchant_is_a_payment() {
+        assert!(is_payment_to_merchant(&op("payment", "GPAYER", MERCHANT), MERCHANT));
+    }
+
+    #[test]
+    fn path_payments_to_merchant_are_payments() {
+        assert!(is_payment_to_merchant(&op("path_payment_strict_receive", "GPAYER", MERCHANT), MERCHANT));
+        assert!(is_payment_to_merchant(&op("path_payment_strict_send", "GPAYER", MERCHANT), MERCHANT));
+    }
+
+    #[test]
+    fn payment_from_merchant_to_someone_else_is_skipped() {
+        assert!(!is_payment_to_merchant(&op("payment", MERCHANT, "GOTHER"), MERCHANT));
+        assert!(!is_payment_to_merchant(&op("path_payment_strict_send", MERCHANT, "GOTHER"), MERCHANT));
+    }
+
+    #[test]
+    fn non_payment_ops_are_skipped_even_when_addressed_to_merchant() {
+        assert!(!is_payment_to_merchant(&op("create_account", "GPAYER", MERCHANT), MERCHANT));
+        assert!(!is_payment_to_merchant(&op("account_merge", "GPAYER", MERCHANT), MERCHANT));
     }
 }
 
