@@ -133,6 +133,17 @@ jobs:
         run: cargo test --locked -- --include-ignored
         continue-on-error: true
 
+      # RustSec audit of the reconciler's dependencies. Accepted advisories live
+      # in reconciler/audit.toml with reasons (see docs/RUNBOOK.md). Any other
+      # advisory, including unmaintained or unsound warnings, fails the build.
+      # cargo-audit is pinned so a new release cannot change the gate silently.
+      - name: Install cargo-audit
+        run: cargo install --locked cargo-audit --version 0.21.2
+
+      - name: Audit reconciler dependencies (Rust)
+        working-directory: reconciler
+        run: cargo audit --deny warnings
+
       # A high-severity finding fails the build; moderate findings are
       # visible in the log without blocking every push on them.
       - name: Audit dependencies
