@@ -457,7 +457,9 @@ restoring from the real off-machine copy is the same one command as restoring fr
 Locally, a daily backup still runs via cron (`crontab -l` to see it) at 03:00 — this is dev-machine
 scheduling only, not something checked into git; the production equivalent is a Railway Cron Job
 service (see [Deployment](#deployment)) running against the database's private connection string,
-never a host crontab. Both scripts have been run for real — restoring into a scratch database and
+never a host crontab. The production schedule is the `cronSchedule` in `db/scripts/railway.json`
+(`0 3 * * *`, UTC) — that file is the source of truth, so a recreated service gets the same schedule
+without relying on a dashboard setting. Both scripts have been run for real — restoring into a scratch database and
 diffing every table's row count against the original, not just checking that `pg_dump` exited zero.
 
 ## Rate limiting
