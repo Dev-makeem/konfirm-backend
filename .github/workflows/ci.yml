@@ -98,6 +98,11 @@ jobs:
       - name: Type check
         run: npx tsc --noEmit -p .
 
+      # Catches base-image or Dockerfile regressions (e.g. a Node version the
+      # engines field doesn't allow) before they reach a deploy.
+      - name: Build root Docker image
+        run: docker build -t konfirm-api .
+
       # Fast suite: unit and e2e specs that only touch the local Postgres.
       # This gates the merge.
       - name: Run tests
