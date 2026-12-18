@@ -441,6 +441,10 @@ BACKUP_S3_BUCKET=my-bucket db/scripts/backup.sh konfirm_dev   # also uploads off
 db/scripts/restore.sh <dump_file|s3://bucket/key> <target_db>  # restores; refuses to clobber a non-empty DB without FORCE=1
 ```
 
+A restore is all-or-nothing: it runs in a single transaction, so if it fails partway (version mismatch,
+missing role or extension, disk full) the target database is left exactly as it was. On success it prints
+row counts for `merchants`, `payments`, and `schema_migrations` to verify the restore.
+
 | Variable | Required | Notes |
 |---|---|---|
 | `BACKUP_S3_BUCKET` | No | If set, `backup.sh` uploads the dump here (via the `aws` CLI) immediately after taking it, before any local pruning runs. If unset, behavior is unchanged from before — local-only, no AWS account needed for day-to-day dev use. |
