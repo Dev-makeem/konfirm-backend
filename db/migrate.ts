@@ -187,10 +187,24 @@ async function up(): Promise<void> {
   console.log(`applied ${pending.length} migration(s).`);
 }
 
+// `down [steps]`: omitted means 1; anything else must be a positive integer.
+// Parsed before any DB work so a bad argument never reaches the LIMIT clause.
+export function parseSteps(arg?: string): number {
+  if (arg === undefined) return 1;
+  const steps = Number(arg);
+  if (!/^\d+$/.test(arg) || !Number.isSafeInteger(steps) || steps < 1) {
+    throw new Error(`invalid steps "${arg}" — expected a positive integer`);
+  }
+  return steps;
+}
+
 async function down(steps: number): Promise<void> {
   assertDownMigrationsExist();
   await ensureTrackingTable();
-  const { rows } = await pool.query('SELECT name FROM schema_migrations ORDER BY applied_at DESC LIMIT $1', [steps]);
+  // applied_at can tie (backfilled rows, several migrations in one run), so
+  // break ties by name: migration names are zero-padded and unique, so this is
+  // the reverse of apply order.
+  const { rows } = await pool.query('SELECT name FROM schema_migrations ORDER BY applied_at DESC, name DESC LIMIT $1', [steps]);
 
   if (rows.length === 0) {
     console.log('nothing to revert.');
@@ -214,7 +228,15 @@ async function main(): Promise<void> {
   if (cmd === 'up') {
     await up();
   } else if (cmd === 'down') {
-    await down(arg ? Number(arg) : 1);
+    let steps: number;
+    try {
+      steps = parseSteps(arg);
+    } catch (err) {
+      console.error(`${(err as Error).message}\nusage: ts-node db/migrate.ts down [steps]`);
+      process.exitCode = 1;
+      return;
+    }
+    await down(steps);
   } else if (cmd === 'check') {
     // No database needed: CI runs this before `up` so a duplicate prefix
     // fails the build with a clear message instead of a confusing apply order.
