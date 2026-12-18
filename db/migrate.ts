@@ -33,7 +33,24 @@ export function checksumOf(sql: string): string {
   return createHash('sha256').update(sql, 'utf8').digest('hex');
 }
 
-async function ensureTrackingTable(db: Pool = pool): Promise<void> {
+// Old → new names for migrations renumbered to clear a duplicate prefix. The
+// file content is unchanged, so a renamed row's recorded checksum still matches.
+const RENAMES_FILE = join(__dirname, 'migration-renames.json');
+
+export function loadMigrationRenames(file: string = RENAMES_FILE): Record<string, string> {
+  return existsSync(file) ? (JSON.parse(readFileSync(file, 'utf8')) as Record<string, string>) : {};
+}
+
+// Re-keys tracking rows written under an old name, so an already-applied
+// migration isn't seen as pending. Idempotent: once renamed, the old name no
+// longer matches any row.
+async function applyMigrationRenames(db: Pool, renames: Record<string, string>): Promise<void> {
+  for (const [oldName, newName] of Object.entries(renames)) {
+    await db.query('UPDATE schema_migrations SET name = $2 WHERE name = $1', [oldName, newName]);
+  }
+}
+
+async function ensureTrackingTable(db: Pool = pool, renames: Record<string, string> = loadMigrationRenames()): Promise<void> {
   await db.query(`
     CREATE TABLE IF NOT EXISTS schema_migrations (
       name TEXT PRIMARY KEY,
@@ -43,6 +60,7 @@ async function ensureTrackingTable(db: Pool = pool): Promise<void> {
   // Existing installs predate the checksum column; add it in place. Rows
   // applied before this change have NULL and are backfilled on the next `up`.
   await db.query('ALTER TABLE schema_migrations ADD COLUMN IF NOT EXISTS checksum TEXT');
+  await applyMigrationRenames(db, renames);
 }
 
 // Fails loudly, before applying anything, when an already-applied migration
@@ -241,4 +259,4 @@ if (require.main === module) {
 
 // Exported for the checksum regression test, which drives `up` against a
 // throwaway migrations directory and its own database/schema.
-export { up, verifyAppliedChecksums };
+export { up, verifyAppliedChecksums, ensureTrackingTable };
