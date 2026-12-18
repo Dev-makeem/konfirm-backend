@@ -2,35 +2,25 @@
 
 Operational notes for on-call and maintainers.
 
-## Referral rewards and disputed/refunded qualifying payments
+## 1. Horizon / Soroban RPC outage
 
-### Decision (issue #57): claw-back is NOT implemented; accepted risk
+**What it looks like:** the reconciler's stdout repeats `Horizon request failed, retrying after backoff`
+(`reconciler/src/horizon.rs`), and/or backend logs show Soroban RPC calls failing with `client error (Connect)`.
+Payments keep landing on-chain but stop appearing in `/activity` and `/payments/by-merchant`.
 
-The referral sweep (`src/referrals/referral-rewards.service.ts`) evaluates the
-qualifying-payment check once via a one-shot `EXISTS` query and then stamps
-`reward_granted_at`, which is treated as permanent. If that qualifying payment
-is later set to `disputed` or `refunded` (see `db/migrations/003_payments.up.sql`
-status values and the admin action in `src/admin/admin-payments.service.ts`),
-the referrer keeps the reward and there is no automatic reversal path.
+**Diagnose:**
+```bash
+curl -sS -o /dev/null -w '%{http_code}\n' "$HORIZON_URL"
+```
+Also check [Stellar's status page](https://status.stellar.org). If `HORIZON_URL` is unset, the app falls back
+to its preset Horizon for the configured network.
 
-We have decided to **accept this risk** rather than implement claw-back, because:
+**Respond:** If the status page shows an incident, this is upstream — wait it out. The reconciler backs off and
+resumes from its stored cursor on its own, so no payments are lost. If the status page is green but `curl`
+fails, check local network/DNS before treating it as an upstream problem. Don't edit the cursor or env vars to
+route around it. While the RPC is down, the compliance check fails open (see §3).
 
-- Dispute/refund volume on payments originated through referral signups is low.
-- The reward value per referral is small relative to the cost of building and
-  operating a reversal path (re-validation windows, idempotent revocation,
-  partial-reversal accounting).
-- A one-shot grant keeps the sweep simple and idempotent; adding re-validation
-  would introduce double-revoke and race hazards for marginal financial benefit.
-
-### What to do if this becomes material
-
-If dispute/refund volume on referral-originated payments grows, revisit this
-decision. A claw-back would need to:
-
-1. Re-validate eligibility after a cooldown window instead of treating
-   `reward_granted_at` as immediately final, and
-2. Revoke idempotently (guard on a revocation marker) so a reward is never
-   double-revoked and the existing grant path is unaffected.
+## 2. Postgres unreachable or connections exhausted
 
 **Current real settings, not assumed:** `pool.ts` sets no explicit size, so `pg`'s `Pool` defaults to
 **max 10 connections** per process. With Postgres's own default `max_connections = 100`, this app
@@ -122,6 +112,36 @@ recorded as `status = 'held'`, `flag_reason = 'duplicate_session'`, with a `seco
 already-paid session` warning in the reconciler log, and the cursor moves on. It is never dropped:
 review it in the admin payments list and set its status by hand (refund, or mark paid if the top-up
 was intended). It doesn't count toward paid volume or owed fees until an admin changes its status.
+
+## Referral rewards and disputed/refunded qualifying payments
+
+### Decision (issue #57): claw-back is NOT implemented; accepted risk
+
+The referral sweep (`src/referrals/referral-rewards.service.ts`) evaluates the
+qualifying-payment check once via a one-shot `EXISTS` query and then stamps
+`reward_granted_at`, which is treated as permanent. If that qualifying payment
+is later set to `disputed` or `refunded` (see `db/migrations/003_payments.up.sql`
+status values and the admin action in `src/admin/admin-payments.service.ts`),
+the referrer keeps the reward and there is no automatic reversal path.
+
+We have decided to **accept this risk** rather than implement claw-back, because:
+
+- Dispute/refund volume on payments originated through referral signups is low.
+- The reward value per referral is small relative to the cost of building and
+  operating a reversal path (re-validation windows, idempotent revocation,
+  partial-reversal accounting).
+- A one-shot grant keeps the sweep simple and idempotent; adding re-validation
+  would introduce double-revoke and race hazards for marginal financial benefit.
+
+### What to do if this becomes material
+
+If dispute/refund volume on referral-originated payments grows, revisit this
+decision. A claw-back would need to:
+
+1. Re-validate eligibility after a cooldown window instead of treating
+   `reward_granted_at` as immediately final, and
+2. Revoke idempotently (guard on a revocation marker) so a reward is never
+   double-revoked and the existing grant path is unaffected.
 
 ## Adding an index to a large, live table
 
