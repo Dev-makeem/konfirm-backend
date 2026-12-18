@@ -587,8 +587,12 @@ export class AdminController {
   })
   @ApiResponse({ status: 200, description: 'Per-token result with transaction hash or error reason.' })
   @ApiResponse({ status: 401, description: 'Not authenticated as admin.' })
-  allowlistChannelTokens() {
-    return this.blockchain.allowlistChannelTokens();
+  async allowlistChannelTokens(@Req() req: AuthedAdminRequest) {
+    const outcome = await this.blockchain.allowlistChannelTokens();
+    await this.actions.log(req.admin.id, 'channel.allowlist-tokens', 'contract', outcome.channelContractId, {
+      results: outcome.results,
+    });
+    return outcome;
   }
 
   // --- Notifications ---
