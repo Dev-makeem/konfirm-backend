@@ -176,11 +176,25 @@ impl Store {
 
     /// Called by the background on-chain compliance check, never inline in
     /// the poll loop — see record_payment_if_new's doc comment for why.
+    ///
+    /// Only a row still 'paid' is flipped: if an admin already moved it
+    /// (e.g. 'refunded') while this check was running, that status wins.
+    /// The flag_reason is 'blocked_address' — the same value the local
+    /// blocklist uses, since verdict.rs/the migration CHECK have no
+    /// on-chain-specific value.
     pub async fn mark_held(&self, payment_id: Uuid) -> Result<()> {
-        sqlx::query("UPDATE payments SET status = 'held' WHERE id = $1")
-            .bind(payment_id)
-            .execute(&self.pool)
-            .await?;
+        let result = sqlx::query(
+            "UPDATE payments SET status = 'held', flag_reason = 'blocked_address' WHERE id = $1 AND status = 'paid'",
+        )
+        .bind(payment_id)
+        .execute(&self.pool)
+        .await?;
+        if result.rows_affected() == 0 {
+            tracing::info!(
+                payment_id = %payment_id,
+                "compliance hold skipped — payment is no longer 'paid' (status already changed)"
+            );
+        }
         Ok(())
     }
 
@@ -750,6 +764,71 @@ mod db_tests {
         assert_eq!(rows[1], (second.id, "held".to_string(), Some("duplicate_session".to_string())));
 
         sqlx::query("DELETE FROM payments WHERE merchant_id = $1").bind(merchant.id).execute(&store.pool).await.unwrap();
+        sqlx::query("DELETE FROM merchants WHERE id = $1").bind(merchant.id).execute(&store.pool).await.unwrap();
+    }
+
+    // The on-chain compliance check flips a 'paid' row to 'held' with a
+    // flag_reason (never NULL), but must not touch a row an admin already
+    // moved off 'paid' while the check was in flight.
+    #[tokio::test]
+    #[ignore]
+    async fn mark_held_sets_reason_only_while_paid() {
+        let url = std::env::var("TEST_DATABASE_URL").unwrap_or_else(|_| "postgres:///konfirm_test".to_string());
+        let store = Store::connect(&url).await.unwrap();
+        let email = format!("heldtest-{}@example.com", Uuid::new_v4());
+        let address = "GBXBABMFZIJPTOFI6STUXA2FMEXDBB4URBD3VS5XDHKMFHGLJZ5WPQBB";
+        let merchant = store.upsert_merchant_by_stellar_address(address, &email, "Held Test").await.unwrap();
+
+        let paging = format!("held-paging-{}", Uuid::new_v4());
+        let verdict = Verdict { status: "paid", flag_reason: None };
+        let recorded = store
+            .record_payment_if_new(
+                &merchant,
+                Some(5150),
+                address,
+                "GDIET4T37N35XU4FY52RMR4Z653WYFITEHGIJXN4VEQTDYR5JSURJDPL",
+                "XLM",
+                None,
+                "1.0000000",
+                Decimal::from_str("1.0000000").unwrap(),
+                None,
+                None,
+                &paging,
+                "held-tx",
+                &verdict,
+                "none",
+                None,
+                "XLM",
+                None,
+            )
+            .await
+            .unwrap()
+            .expect("a new paging token is inserted");
+
+        // A 'paid' row is held with a reason.
+        store.mark_held(recorded.id).await.unwrap();
+        let row: (String, Option<String>) = sqlx::query_as("SELECT status, flag_reason FROM payments WHERE id = $1")
+            .bind(recorded.id)
+            .fetch_one(&store.pool)
+            .await
+            .unwrap();
+        assert_eq!(row, ("held".to_string(), Some("blocked_address".to_string())));
+
+        // A row an admin already refunded is left alone by a late check.
+        sqlx::query("UPDATE payments SET status = 'refunded', flag_reason = NULL WHERE id = $1")
+            .bind(recorded.id)
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        store.mark_held(recorded.id).await.unwrap();
+        let row: (String, Option<String>) = sqlx::query_as("SELECT status, flag_reason FROM payments WHERE id = $1")
+            .bind(recorded.id)
+            .fetch_one(&store.pool)
+            .await
+            .unwrap();
+        assert_eq!(row, ("refunded".to_string(), None));
+
+        sqlx::query("DELETE FROM payments WHERE id = $1").bind(recorded.id).execute(&store.pool).await.unwrap();
         sqlx::query("DELETE FROM merchants WHERE id = $1").bind(merchant.id).execute(&store.pool).await.unwrap();
     }
 }
