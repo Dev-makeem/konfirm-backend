@@ -421,19 +421,21 @@ async fn poll_once(
             )
         });
 
-        let Some(muxed_id) = muxed_id else {
-            tracing::warn!(paging_token = %op.paging_token, "payment carries no session memo or muxed destination — recording unmatched");
-            *cursor = op.paging_token.clone();
-            continue;
-        };
-
-        let muxed_id = match i64::try_from(muxed_id) {
-            Ok(id) => id,
-            Err(_) => {
-                tracing::warn!(paging_token = %op.paging_token, muxed_id, "muxed id exceeds the signed BIGINT range — recording unmatched");
-                *cursor = op.paging_token.clone();
-                continue;
+        // Money that arrived without a usable session id is still recorded:
+        // muxed_id stays NULL, the link lookup finds nothing, and the verdict
+        // below holds it as 'no_session' so the merchant and an admin can see it.
+        let muxed_id: Option<i64> = match muxed_id {
+            None => {
+                tracing::warn!(paging_token = %op.paging_token, "payment carries no session memo or muxed destination — recording as held (no_session)");
+                None
             }
+            Some(id) => match i64::try_from(id) {
+                Ok(id) => Some(id),
+                Err(_) => {
+                    tracing::warn!(paging_token = %op.paging_token, muxed_id = id, "muxed id exceeds the signed BIGINT range — recording as held (no_session)");
+                    None
+                }
+            },
         };
 
         let (asset_code, asset_issuer): (String, Option<String>) = match op.asset_type.as_deref() {
@@ -539,7 +541,10 @@ async fn poll_once(
         // a reason. A fee that was expected but absent is flagged, not held:
         // the merchant was paid in full.
         let raw_paid: rust_decimal::Decimal = raw_amount.parse().context("horizon returned a non-decimal payment amount")?;
-        let link = store.link_expectation(merchant.id, muxed_id).await?;
+        let link = match muxed_id {
+            Some(id) => store.link_expectation(merchant.id, id).await?,
+            None => None,
+        };
         let verdict_issuer = asset_issuer.as_deref();
         let verdict = verdict::assess(link.as_ref(), raw_paid, &asset_code, verdict_issuer);
 
@@ -564,7 +569,7 @@ async fn poll_once(
             };
         if verdict.status == "held" {
             tracing::warn!(
-                muxed_id,
+                muxed_id = ?muxed_id,
                 tx_hash = %op.transaction_hash,
                 reason = ?verdict.flag_reason,
                 "payment held for review: does not match its session's link"
@@ -595,7 +600,7 @@ async fn poll_once(
 
         if let Some(recorded) = recorded {
             tracing::info!(
-                muxed_id,
+                muxed_id = ?muxed_id,
                 merchant_id = %merchant.id,
                 payer = %payer,
                 raw_amount = %raw_amount,
@@ -611,7 +616,7 @@ async fn poll_once(
                 tracing::warn!(
                     payment_id = %recorded.id,
                     merchant_id = %merchant.id,
-                    muxed_id,
+                    muxed_id = ?muxed_id,
                     tx_hash = %op.transaction_hash,
                     "second payment to an already-paid session — recorded as held (duplicate_session) for review"
                 );
