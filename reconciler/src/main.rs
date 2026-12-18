@@ -260,7 +260,17 @@ async fn watch_all(interval_secs: u64) -> Result<()> {
 
     loop {
         record_tick();
-        let active = store.find_active_merchants().await?;
+        // A transient refresh failure (e.g. a pool acquire timeout during a
+        // Postgres blip) must not tear down every merchant task: keep the
+        // current watchers as-is and retry on the next cycle.
+        let active = match store.find_active_merchants().await {
+            Ok(active) => active,
+            Err(err) => {
+                tracing::warn!(error = %err, "failed to refresh active merchant list — keeping existing watchers and retrying");
+                tokio::time::sleep(Duration::from_secs(MERCHANT_REFRESH_SECS)).await;
+                continue;
+            }
+        };
         let active_ids: HashSet<Uuid> = active.iter().map(|(id, _)| *id).collect();
 
         // A suspension takes effect within one refresh cycle, not a
