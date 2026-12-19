@@ -679,3 +679,6 @@ I don't have credentials for any of this — these steps need to be done directl
 
 <!-- handsoff-issue-489 -->
 - #489: effective_fee_bps uses Merchant.fee_bps cached at task start — admin fee-rate changes ignored until restart
+
+<!-- handsoff-issue-490 -->
+- #490: watch_all keys tasks by id only — payout-address change keeps polling old address; dead tasks never respawn
