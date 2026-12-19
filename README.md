@@ -676,3 +676,6 @@ I don't have credentials for any of this — these steps need to be done directl
 
 <!-- handsoff-issue-62 -->
 - #62: README API reference omits the referral and public Bazaar endpoints
+
+<!-- handsoff-issue-489 -->
+- #489: effective_fee_bps uses Merchant.fee_bps cached at task start — admin fee-rate changes ignored until restart
