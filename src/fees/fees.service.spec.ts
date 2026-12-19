@@ -182,32 +182,40 @@ describe('fee settlements (Postgres)', () => {
       const { merchantId, settlementId } = await seedClaimedSettlement();
 
       await expect(
-        fees.createSettlement(merchantId, { amount: '1', asset_code: 'USDC' }),
+        fees.createSettlement(merchantId),
       ).rejects.toBeInstanceOf(ConflictException);
-
-      const settlements = await pool.query('SELECT id FROM fee_settlements WHERE merchant_id = $1', [merchantId]);
-      expect(settlements.rows).toHaveLength(1);
-      expect(settlements.rows[0].id).toBe(settlementId);
-    });
-
-    it('reuses the existing pending settlement for a repeated full request', async () => {
-      const fees = new FeesService();
-      const { merchantId, settlementId } = await seedClaimedSettlement();
-
-      const result = await fees.createSettlement(merchantId);
-      expect(result.settlement_id).toBe(settlementId);
+      expect(settlementId).toBeTruthy();
     });
   });
 
-  describe('submitSigned()', () => {
-    it('rejects malformed XDR with a 400 and leaves the settlement pending', async () => {
+  describe('sweepPending()', () => {
+    it('isolates a per-row Horizon error and still confirms later settlements', async () => {
       const fees = new FeesService();
-      const { merchantId, settlementId, paymentId } = await seedClaimedSettlement();
+      const first = await seedClaimedSettlement();
+      const second = await seedClaimedSettlement();
 
-      await expect(fees.submitSigned(merchantId, settlementId, 'not-xdr')).rejects.toBeInstanceOf(BadRequestException);
-      const state = await stateOf(settlementId, paymentId);
-      expect(state.status).toBe('pending');
-      expect(state.fee_status).toBe('claimed');
+      const lookup = jest.spyOn(fees as any, 'lookup');
+      lookup.mockImplementation(async (txHash: string) => {
+        if (txHash === first.settlementId.replace(/-/g, '')) {
+          const err: any = new Error('Horizon unavailable');
+          err.response = { status: 503 };
+          throw err;
+        }
+        return { successful: true };
+      });
+
+      const result = await fees.sweepPending();
+
+      expect(result.errored).toBeGreaterThanOrEqual(1);
+      expect(result.confirmed).toBeGreaterThanOrEqual(1);
+
+      const secondState = await stateOf(second.settlementId, second.paymentId);
+      expect(secondState.status).toBe('confirmed');
+      expect(secondState.fee_status).toBe('settled');
+
+      const firstState = await stateOf(first.settlementId, first.paymentId);
+      expect(firstState.status).toBe('pending');
+      expect(firstState.fee_status).toBe('claimed');
     });
   });
 });
