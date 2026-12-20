@@ -1,4 +1,4 @@
-import { BadRequestException, Injectable } from '@nestjs/common';
+import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
 import { pool } from '../db/pool';
 
 // docs/RUNBOOK.md §4's most important rule, now enforced in code instead of
@@ -25,14 +25,27 @@ export class AdminReconcilerService {
   }
 
   async rewind(target: string) {
-    const { rows } = await pool.query(`SELECT value FROM reconciler_state WHERE key = 'cursor'`);
-    const current = rows[0]?.value ?? 'now';
-    assertNotForward(current, target);
+    // Read and write under one row lock (#451).
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      const { rows } = await client.query(`SELECT value FROM reconciler_state WHERE key = 'cursor' FOR UPDATE`);
+      if (rows.length === 0) throw new NotFoundException('reconciler cursor not initialised');
+      const current = rows[0].value;
+      assertNotForward(current, target);
 
-    const { rows: updated } = await pool.query(
-      `UPDATE reconciler_state SET value = $1, updated_at = NOW() WHERE key = 'cursor' RETURNING value, updated_at`,
-      [target],
-    );
-    return { previous: current, ...updated[0] };
+      const { rows: updated } = await client.query(
+        `UPDATE reconciler_state SET value = $1, updated_at = NOW() WHERE key = 'cursor' RETURNING value, updated_at`,
+        [target],
+      );
+      if (updated.length === 0) throw new NotFoundException('reconciler cursor not initialised');
+      await client.query('COMMIT');
+      return { previous: current, ...updated[0] };
+    } catch (err) {
+      await client.query('ROLLBACK').catch(() => undefined);
+      throw err;
+    } finally {
+      client.release();
+    }
   }
 }
