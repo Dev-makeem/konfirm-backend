@@ -117,14 +117,18 @@ export class PaymentAttestationSweeperService {
       `SELECT id, onchain_payment_id
        FROM payments
        WHERE status = 'paid' AND onchain_payment_id IS NOT NULL
-       ORDER BY created_at ASC
+       ORDER BY void_checked_at ASC NULLS FIRST, created_at ASC
        LIMIT $1`,
       [BATCH_SIZE],
     );
 
     for (const row of rows) {
       try {
-        if (!(await this.attestation.isVoided(row.onchain_payment_id))) continue;
+        const voided = await this.attestation.isVoided(row.onchain_payment_id);
+        // Stamp every successful check so the next sweep moves on to rows that
+        // have not been checked yet (or were checked longest ago).
+        await pool.query(`UPDATE payments SET void_checked_at = NOW() WHERE id = $1`, [row.id]);
+        if (!voided) continue;
         await pool.query(
           `UPDATE payments SET status = 'voided', voided_at = NOW() WHERE id = $1 AND status = 'paid'`,
           [row.id],
