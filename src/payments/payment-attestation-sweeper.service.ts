@@ -3,6 +3,7 @@ import { Cron } from '@nestjs/schedule';
 import { pool } from '../db/pool';
 import { MAILER, Mailer, paymentConfirmedMail } from '../mail/mailer';
 import { PaymentAttestationService } from './payment-attestation.service';
+import { ATTESTATION_LOCK_KEY, VOID_LOCK_KEY } from '../common/advisory-lock-keys';
 
 // Arbitrary but stable pg_advisory_lock key -- namespaced away from
 // ChannelKeeperService's KEEPER_LOCK_KEY (402_001),
@@ -11,10 +12,8 @@ import { PaymentAttestationService } from './payment-attestation.service';
 // double-sweep-across-replicas guard already proven safe for the channel
 // keeper (two independent pg.Pool instances, two concurrent sweep() calls,
 // exactly one real on-chain checkpoint landed).
-const ATTESTATION_LOCK_KEY = 402_004;
 // Void reconciliation (issue #189) is a separate sweep with its own key so a
 // slow attestation batch can never starve it.
-const VOID_LOCK_KEY = 402_005;
 const BATCH_SIZE = 20;
 // A claim older than this is treated as abandoned (process died mid-attest)
 // and retried. Long enough to cover a slow Soroban submission, short enough

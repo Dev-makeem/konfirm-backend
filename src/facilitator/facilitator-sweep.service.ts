@@ -20,6 +20,7 @@ import { FacilitatorSpendGuardService, FacilitatorHalted, FacilitatorSpendCapExc
 import { NETWORK_PASSPHRASE, RPC_URL } from '../common/stellar-network';
 import { USDC_SAC_ID, TREASURY_CONTRACT_ID } from '../common/stellar-network';
 import { toStroops, fromStroops } from '../common/money-rules';
+import { FACILITATOR_SWEEP_LOCK_KEY as SWEEP_LOCK_KEY } from '../common/advisory-lock-keys';
 
 // USDC's SAC (SEP-41 token contract) on testnet -- same address
 // admin-treasury.service.ts and @x402/stellar's own ExactStellarScheme use.
@@ -29,7 +30,6 @@ import { toStroops, fromStroops } from '../common/money-rules';
 const STROOPS_PER_UNIT = 10_000_000;
 // Arbitrary but stable pg_advisory_lock key -- namespaced away from
 // ChannelKeeperService's own KEEPER_LOCK_KEY (402_001).
-const SWEEP_LOCK_KEY = 402_002;
 
 interface SacTokenContract {
   balance(args: { id: string }, options?: MethodOptions): Promise<AssembledTransaction<bigint>>;

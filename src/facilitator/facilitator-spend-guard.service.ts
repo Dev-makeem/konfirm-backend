@@ -1,11 +1,11 @@
 import { Injectable, Logger, OnModuleInit } from '@nestjs/common';
 import type { PoolClient } from 'pg';
 import { pool } from '../db/pool';
+import { SPEND_GUARD_LOCK_KEY } from '../common/advisory-lock-keys';
 
 const HALT_KEY = 'halted_at';
 const HALT_REASON_KEY = 'halt_reason';
 const CAP_OVERRIDE_KEY = 'daily_cap_usdc';
-const SPEND_GUARD_LOCK_KEY = 402_005;
 const CAP_ENV_VAR = 'FACILITATOR_DAILY_SPEND_CAP_USDC';
 
 // A plain non-negative decimal: "5000", "5000.50". Deliberately stricter than
