@@ -79,7 +79,9 @@ export class AdminTreasurySettlementsService {
       .build();
     const sim = await server.simulateTransaction(tx);
     if (!rpc.Api.isSimulationSuccess(sim) || !sim.result) {
-      throw new Error(`get_settlement simulation failed for settlement ${onchainSettlementId} (likely NotFound)`);
+      const detail = rpc.Api.isSimulationError(sim) ? sim.error : 'no result';
+      if (/NotFound/i.test(detail)) throw new NotFoundException('settlement not found on-chain');
+      throw new BadRequestException(`get_settlement simulation failed for settlement ${onchainSettlementId}: ${detail}`);
     }
     const settlement = scValToNative(sim.result.retval) as {
       merchant: string;
