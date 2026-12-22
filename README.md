@@ -150,7 +150,7 @@ DATABASE_URL=postgres://you@localhost:5432/konfirm_dev \
 
 | Command | Usage | Purpose |
 |---|---|---|
-| `seed-merchant` | `seed-merchant <stellar_address> <email> [name]` | Create/update a merchant row directly (bypasses signup — useful for scripted setup) |
+| `seed-merchant` | `seed-merchant <stellar_address> <email> [name] [--force]` | Create a merchant row directly (bypasses signup — useful for scripted setup). Exits with an error if a merchant with that email already exists. `--force` overwrites that merchant's payout address (logged at `warn` with the old and new address). Refuses to run when `NODE_ENV` or `RECONCILER_ENV` is `production` unless `--force` is passed. |
 | `watch` | `watch <merchant_address> [max_polls=20] [interval_secs=3]` | Poll Horizon for new payments to this address and record confirmed ones |
 | `set-cursor` | `set-cursor <value\|'now'>` | Manually reset the Horizon paging cursor — a deliberate recovery/replay escape hatch, not a routine command |
 
@@ -261,7 +261,7 @@ This table lists every route in `src/admin/admin.controller.ts`, and every route
 | `GET` | `/admin/fee-revenue/daily` 🔐 | — | Daily fee revenue series |
 | `GET` | `/admin/users` 🔐 | — | Every payer address, with payment count and volume across all statuses |
 | `GET` | `/admin/wallets` 🔐 | — | Every address in the system with its roles (merchant, payer, blocked), in one directory |
-| `GET` | `/admin/exchange-rate/live` 🔐 | — | Current XLM and EURC to USD rates used for fee math |
+| `GET` | `/admin/exchange-rate/live` 🔐 | — | Display-only live XLM/USDC and EURC/USDC mid rates (`{ xlm, eurc }`); not used to convert payments |
 | `GET` | `/admin/exchange-rate/conversions` 🔐 | — | Rates applied to individual payments |
 | `GET` | `/admin/referrals` 🔐 | — | Referral attributions and reward status |
 | `GET` | `/admin/bazaar-listings` 🔐 | — | x402 Bazaar submissions awaiting review |
@@ -441,6 +441,10 @@ BACKUP_S3_BUCKET=my-bucket db/scripts/backup.sh konfirm_dev   # also uploads off
 db/scripts/restore.sh <dump_file|s3://bucket/key> <target_db>  # restores; refuses to clobber a non-empty DB without FORCE=1
 ```
 
+A restore is all-or-nothing: it runs in a single transaction, so if it fails partway (version mismatch,
+missing role or extension, disk full) the target database is left exactly as it was. On success it prints
+row counts for `merchants`, `payments`, and `schema_migrations` to verify the restore.
+
 | Variable | Required | Notes |
 |---|---|---|
 | `BACKUP_S3_BUCKET` | No | If set, `backup.sh` uploads the dump here (via the `aws` CLI) immediately after taking it, before any local pruning runs. If unset, behavior is unchanged from before — local-only, no AWS account needed for day-to-day dev use. |
@@ -453,7 +457,9 @@ restoring from the real off-machine copy is the same one command as restoring fr
 Locally, a daily backup still runs via cron (`crontab -l` to see it) at 03:00 — this is dev-machine
 scheduling only, not something checked into git; the production equivalent is a Railway Cron Job
 service (see [Deployment](#deployment)) running against the database's private connection string,
-never a host crontab. Both scripts have been run for real — restoring into a scratch database and
+never a host crontab. The production schedule is the `cronSchedule` in `db/scripts/railway.json`
+(`0 3 * * *`, UTC) — that file is the source of truth, so a recreated service gets the same schedule
+without relying on a dashboard setting. Both scripts have been run for real — restoring into a scratch database and
 diffing every table's row count against the original, not just checking that `pg_dump` exited zero.
 
 ## Rate limiting
@@ -493,7 +499,8 @@ documented above.
 ## Compliance
 
 Every payment is screened against the same deployed Soroban contract (`is_allowed`, contract id
-`CDDVLE2DZQAYFY3Z2Z74TUNNPC4ROUACSBXOB2P64IT75EZFAQXSRSXY`) — the API (`payments.service.ts`,
+set by `COMPLIANCE_CONTRACT_ID` for the environment, defaulting to the testnet preset in
+`src/common/stellar-network.ts`) — the API (`payments.service.ts`,
 `x402.service.ts`) calls it directly over Soroban RPC via `src/common/onchain-compliance.ts`
 (`@stellar/stellar-sdk/contract`'s `Client`, simulate-only — `is_allowed` never mutates state, so no
 signing or submission is needed); the reconciler's `compliance.rs` does the same over RPC now too, via
@@ -608,10 +615,10 @@ one, not a generic template.
 - **QR payers' fees are settled by the merchant, not by the payer.** A merchant who never settles keeps a debt on their account. Enforcement is visibility and suspension, not an automatic block.
 - **Fees are collected only in USDC.** The treasury contract takes one token, so XLM and EURC fee balances accumulate unswept.
 
-- **Testnet only, and enforced.** `STELLAR_NETWORK=mainnet` is refused at boot. Horizon and RPC endpoints are configurable, but the USDC/EURC issuers, contract ids, USDC SAC id, and testnet anchor are still testnet values. The full list is in `src/common/stellar-network.ts`. Mainnet also needs a funded production USDC issuer, secrets in a real secrets manager, and HTTPS in front of the session cookie. Hot-key separation is in [docs/KEYS.md](docs/KEYS.md).
+- **Mainnet has never been run.** `STELLAR_NETWORK=mainnet` boots only when every required identifier is set explicitly and each one is a valid Stellar strkey; otherwise boot fails and names what is missing or invalid. Testnet defaults are never used on mainnet. The required list is in [docs/specs/06-mainnet.md](docs/specs/06-mainnet.md) and `src/common/stellar-network.ts`. Setting the variables makes the process start, which is not the same as the system working. Mainnet also needs a funded production USDC issuer, secrets in a real secrets manager, and HTTPS in front of the session cookie. Hot-key separation is in [docs/KEYS.md](docs/KEYS.md).
 - **XLM, USDC, and EURC.** All three resolve through `resolveAsset()` and get real fee/net USD math via the reconciler's live order-book conversion (see `reconciler/src/horizon.rs`'s `xlm_usdc_rate`/`eurc_usdc_rate`) — no other currency is wired up.
 - **SEP-7/QR compliance screening is after-the-fact, not preventive** — by the time the reconciler can check it, the payment has already landed on-chain. See [Compliance](#compliance) for the full design; this is an architectural ceiling of the SEP-7 flow itself, not something a code change on Konfirm's side can move earlier.
-- **The reconciler watches one merchant address per process.** Fine for a pilot; a real deployment needs either one process per merchant or a multi-account watch loop.
+- **`watch-all` runs every active merchant in one process**, so a crash or restart pauses all of them together. The shipped `reconciler/Dockerfile` still runs single-merchant `watch` for `MERCHANT_STELLAR_ADDRESS` until the Dockerfile entrypoint is switched (#487).
 - Fails open, loudly, if the compliance contract is unreachable (logged, never silent) — a deliberate choice, not an oversight.
 - **The compliance blocklist and reconciler rewind guard don't reach the SEP-7/QR checkout path or process-level coordination respectively** — see the [Admin](#admin) section above for exactly what each does and doesn't cover.
 - **Withdrawal-attempt tracking is visibility only** — Konfirm has no authority over the anchor's own transaction state, so there's no admin "resolve this" action, only a record of what the anchor last reported.

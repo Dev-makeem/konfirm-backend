@@ -2,40 +2,36 @@
 
 Operational notes for on-call and maintainers.
 
-## Referral rewards and disputed/refunded qualifying payments
+## 1. Horizon / Soroban RPC outage
 
-### Decision (issue #57): claw-back is NOT implemented; accepted risk
+**What it looks like:** the reconciler's stdout repeats `Horizon request failed, retrying after backoff`
+(`reconciler/src/horizon.rs`), and/or backend logs show Soroban RPC calls failing with `client error (Connect)`.
+Payments keep landing on-chain but stop appearing in `/activity` and `/payments/by-merchant`.
 
-The referral sweep (`src/referrals/referral-rewards.service.ts`) evaluates the
-qualifying-payment check once via a one-shot `EXISTS` query and then stamps
-`reward_granted_at`, which is treated as permanent. If that qualifying payment
-is later set to `disputed` or `refunded` (see `db/migrations/003_payments.up.sql`
-status values and the admin action in `src/admin/admin-payments.service.ts`),
-the referrer keeps the reward and there is no automatic reversal path.
+**Diagnose:**
+```bash
+curl -sS -o /dev/null -w '%{http_code}\n' "$HORIZON_URL"
+```
+Also check [Stellar's status page](https://status.stellar.org). If `HORIZON_URL` is unset, the app falls back
+to its preset Horizon for the configured network.
 
-We have decided to **accept this risk** rather than implement claw-back, because:
+**Respond:** If the status page shows an incident, this is upstream — wait it out. The reconciler backs off and
+resumes from its stored cursor on its own, so no payments are lost. If the status page is green but `curl`
+fails, check local network/DNS before treating it as an upstream problem. Don't edit the cursor or env vars to
+route around it. While the RPC is down, the compliance check fails open (see §3).
 
-- Dispute/refund volume on payments originated through referral signups is low.
-- The reward value per referral is small relative to the cost of building and
-  operating a reversal path (re-validation windows, idempotent revocation,
-  partial-reversal accounting).
-- A one-shot grant keeps the sweep simple and idempotent; adding re-validation
-  would introduce double-revoke and race hazards for marginal financial benefit.
-
-### What to do if this becomes material
-
-If dispute/refund volume on referral-originated payments grows, revisit this
-decision. A claw-back would need to:
-
-1. Re-validate eligibility after a cooldown window instead of treating
-   `reward_granted_at` as immediately final, and
-2. Revoke idempotently (guard on a revocation marker) so a reward is never
-   double-revoked and the existing grant path is unaffected.
+## 2. Postgres unreachable or connections exhausted
 
 **Current real settings, not assumed:** `pool.ts` sets no explicit size, so `pg`'s `Pool` defaults to
 **max 10 connections** per process. With Postgres's own default `max_connections = 100`, this app
 alone can't exhaust the server — but the reconciler (a separate process, its own `sqlx` pool) and any
 other process sharing this database count against the same ceiling.
+
+The reconciler's `sqlx` pool is sized by `RECONCILER_DB_MAX_CONNECTIONS` (default **5**, must be a
+positive integer; invalid values fail at startup). Under `watch-all` every active merchant's poll loop
+shares that one pool, so raise it as merchant count grows. The chosen size is logged once at startup
+("reconciler Postgres pool ready"). If you see pool acquire timeouts, check this value before assuming
+the database is down. Budget it against `max_connections` alongside the API's pool.
 
 **Diagnose:**
 ```bash
@@ -60,23 +56,32 @@ disaster recovery (i.e., restoring over a genuinely corrupted `konfirm_dev`).
 ## 3. Compliance check (Soroban contract call) failing
 
 **What it looks like:** server logs show `[compliance] on-chain check unreachable, failing open`,
-repeatedly, in `payments.service.ts`. Checkout keeps working — that's the point of failing open — but
-every payer is passing screening only because the check itself couldn't run, not because they were
-actually cleared.
+repeatedly, in `src/common/onchain-compliance.ts` (called from `payments.service.ts` and `x402.service.ts`).
+Checkout keeps working — that's the point of failing open — but every payer is passing screening only
+because the check itself couldn't run, not because they were actually cleared.
 
-**This already happened** — the `stellar` CLI's underlying Soroban RPC call failed with `client error
-(Connect)` during the same Horizon outage above, since both point at the same testnet infrastructure.
+**This already happened** — the compliance Soroban RPC call failed with `client error (Connect)` during
+the same Horizon outage above, since both point at the same testnet infrastructure.
 
-**Diagnose:**
+**Diagnose:** the app calls `is_allowed` over Soroban RPC (simulate-only) from `src/common/onchain-compliance.ts`,
+and the reconciler does the same from `reconciler/src/compliance.rs`. Both read the contract ID from
+`COMPLIANCE_CONTRACT_ID` (default: the testnet preset in `src/common/stellar-network.ts`). Confirm which ID
+the environment is using before probing it:
 ```bash
-stellar contract invoke --id CDDVLE2DZQAYFY3Z2Z74TUNNPC4ROUACSBXOB2P64IT75EZFAQXSRSXY \
+echo "$COMPLIANCE_CONTRACT_ID"
+```
+Then, optionally, check the contract directly with the stellar CLI as a manual tool (the app does not use
+the CLI). Use the configured ID, never a hardcoded one:
+```bash
+stellar contract invoke --id "$COMPLIANCE_CONTRACT_ID" \
   --source deployer --network testnet -- is_allowed --addr GBXBABMFZIJPTOFI6STUXA2FMEXDBB4URBD3VS5XDHKMFHGLJZ5WPQBB
 ```
-If this hangs or errors outside of the app entirely, it's the same upstream issue as #1.
+If this hangs or errors outside of the app entirely, it's the same upstream issue as #1. If the
+app's warning fires but this probe answers normally, check that the env var matches the intended contract.
 
-**Respond:** Same as #1 if it's an RPC outage. If the CLI itself is missing or misconfigured (not
-installed, wrong `deployer` identity) rather than a network issue, `grep` the exact error — a
-`command not found` versus a `client error` are different problems with the same symptom.
+**Respond:** Same as #1 if it's an RPC outage. If the RPC is healthy but the check still fails open, look at
+the exact error in the `[compliance] on-chain check unreachable` log line, and check the contract ID the
+process is actually using.
 
 **This is a fail-open system by design** — the tradeoff documented in the README is that an
 unreachable compliance check never blocks a real payer, at the cost of screening not actually running
@@ -124,6 +129,36 @@ already-paid session` warning in the reconciler log, and the cursor moves on. It
 review it in the admin payments list and set its status by hand (refund, or mark paid if the top-up
 was intended). It doesn't count toward paid volume or owed fees until an admin changes its status.
 
+## Referral rewards and disputed/refunded qualifying payments
+
+### Decision (issue #57): claw-back is NOT implemented; accepted risk
+
+The referral sweep (`src/referrals/referral-rewards.service.ts`) evaluates the
+qualifying-payment check once via a one-shot `EXISTS` query and then stamps
+`reward_granted_at`, which is treated as permanent. If that qualifying payment
+is later set to `disputed` or `refunded` (see `db/migrations/003_payments.up.sql`
+status values and the admin action in `src/admin/admin-payments.service.ts`),
+the referrer keeps the reward and there is no automatic reversal path.
+
+We have decided to **accept this risk** rather than implement claw-back, because:
+
+- Dispute/refund volume on payments originated through referral signups is low.
+- The reward value per referral is small relative to the cost of building and
+  operating a reversal path (re-validation windows, idempotent revocation,
+  partial-reversal accounting).
+- A one-shot grant keeps the sweep simple and idempotent; adding re-validation
+  would introduce double-revoke and race hazards for marginal financial benefit.
+
+### What to do if this becomes material
+
+If dispute/refund volume on referral-originated payments grows, revisit this
+decision. A claw-back would need to:
+
+1. Re-validate eligibility after a cooldown window instead of treating
+   `reward_granted_at` as immediately final, and
+2. Revoke idempotently (guard on a revocation marker) so a reward is never
+   double-revoked and the existing grant path is unaffected.
+
 ## Adding an index to a large, live table
 
 A plain `CREATE INDEX` takes a `SHARE` lock that blocks every INSERT/UPDATE/DELETE on the table for the
@@ -136,6 +171,27 @@ runner's non-transactional path:
 3. If the build fails partway, Postgres leaves an `INVALID` index behind and the migration stays
    pending. Check with `SELECT indexrelid::regclass FROM pg_index WHERE NOT indisvalid;`, drop it with
    `DROP INDEX CONCURRENTLY`, then re-run `npm run migrate:up`.
+
+## Renumbering a migration whose prefix collides
+
+`migrate:check` and `migrate:up` refuse to run while two `.up.sql` files share a numeric prefix. To fix
+a collision without touching applied migrations:
+
+1. Pick unused prefixes above the highest existing one. Renumber the later-applied file(s) only; keep
+   the earliest-applied one at its current name. Production's order is
+   `SELECT name, applied_at FROM schema_migrations ORDER BY applied_at;`.
+2. Rename both the `.up.sql` and `.down.sql` with `mv`. Do not edit their contents: the checksum guard
+   compares file bytes, so a content edit would fail every existing database.
+3. Add each `"<old name>": "<new name>"` pair to `db/migration-renames.json`. On the next `up` or
+   `down`, `ensureTrackingTable` re-keys the tracking row in place, so the migration isn't seen as
+   pending and its recorded checksum still matches. Leave the entries in place: an old backup restored
+   later still needs them.
+4. Run `npm run migrate:check`, then run `npm run migrate:up` against a database that has the old names.
+   It should report `up to date — nothing to apply.`
+
+Renaming doesn't change what a database already has, but a fresh database applies files in sorted
+name order, so a renamed file runs after everything below its new prefix. Check that no unrenamed file
+depends on a renamed file's objects first.
 
 ## Verifying migrations against real data (manual, before a risky migration ships)
 
@@ -156,6 +212,9 @@ dropdb konfirm_migration_check
 Note the date and migration range you verified in the PR description.
 
 ## Accepted dependency advisories (reconciler)
+
+The accepted advisories are listed with reasons in `reconciler/audit.toml`. CI runs
+`cargo audit --deny warnings` in `reconciler/` and fails on any advisory not listed there.
 
 `cd reconciler && cargo audit` is expected to report exactly one accepted item after a plain
 `cargo update`: `h2 0.3.27` (and `rustls-pemfile 1.0.4`), pulled in transitively by
