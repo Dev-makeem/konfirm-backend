@@ -33,24 +33,7 @@ export function checksumOf(sql: string): string {
   return createHash('sha256').update(sql, 'utf8').digest('hex');
 }
 
-// Old → new names for migrations renumbered to clear a duplicate prefix. The
-// file content is unchanged, so a renamed row's recorded checksum still matches.
-const RENAMES_FILE = join(__dirname, 'migration-renames.json');
-
-export function loadMigrationRenames(file: string = RENAMES_FILE): Record<string, string> {
-  return existsSync(file) ? (JSON.parse(readFileSync(file, 'utf8')) as Record<string, string>) : {};
-}
-
-// Re-keys tracking rows written under an old name, so an already-applied
-// migration isn't seen as pending. Idempotent: once renamed, the old name no
-// longer matches any row.
-async function applyMigrationRenames(db: Pool, renames: Record<string, string>): Promise<void> {
-  for (const [oldName, newName] of Object.entries(renames)) {
-    await db.query('UPDATE schema_migrations SET name = $2 WHERE name = $1', [oldName, newName]);
-  }
-}
-
-async function ensureTrackingTable(db: Pool = pool, renames: Record<string, string> = loadMigrationRenames()): Promise<void> {
+async function ensureTrackingTable(db: Pool): Promise<void> {
   await db.query(`
     CREATE TABLE IF NOT EXISTS schema_migrations (
       name TEXT PRIMARY KEY,
@@ -60,18 +43,17 @@ async function ensureTrackingTable(db: Pool = pool, renames: Record<string, stri
   // Existing installs predate the checksum column; add it in place. Rows
   // applied before this change have NULL and are backfilled on the next `up`.
   await db.query('ALTER TABLE schema_migrations ADD COLUMN IF NOT EXISTS checksum TEXT');
-  await applyMigrationRenames(db, renames);
 }
 
 // Fails loudly, before applying anything, when an already-applied migration
 // file no longer matches the checksum recorded when it ran. NULL checksums
 // (rows from before checksums existed) are backfilled rather than rejected.
-async function verifyAppliedChecksums(db: Pool = pool, migrationsDir: string = MIGRATIONS_DIR): Promise<void> {
+async function verifyAppliedChecksums(db: Pool = pool, dir: string = MIGRATIONS_DIR): Promise<void> {
   const { rows } = await db.query('SELECT name, checksum FROM schema_migrations');
   const mismatches: string[] = [];
 
   for (const { name, checksum } of rows as { name: string; checksum: string | null }[]) {
-    const file = join(migrationsDir, `${name}.up.sql`);
+    const file = join(dir, `${name}.up.sql`);
     if (!existsSync(file)) {
       mismatches.push(`${name}: applied but ${name}.up.sql is missing`);
       continue;
@@ -183,13 +165,13 @@ export async function applyMigrationSql(db: Pool, sql: string, trackingQuery: st
   }
 }
 
-async function up(db: Pool = pool, migrationsDir: string = MIGRATIONS_DIR): Promise<void> {
-  assertDownMigrationsExist(migrationsDir);
+export async function up(db: Pool = pool, dir: string = MIGRATIONS_DIR): Promise<void> {
+  assertDownMigrationsExist(dir);
   await ensureTrackingTable(db);
-  await verifyAppliedChecksums(db, migrationsDir);
+  await verifyAppliedChecksums(db, dir);
   const { rows } = await db.query('SELECT name FROM schema_migrations');
   const applied = new Set(rows.map((r) => r.name as string));
-  const pending = pendingUpFilesFrom(migrationsDir, applied);
+  const pending = pendingUpFilesFrom(dir, applied);
 
   if (pending.length === 0) {
     console.log('up to date — nothing to apply.');
@@ -199,16 +181,30 @@ async function up(db: Pool = pool, migrationsDir: string = MIGRATIONS_DIR): Prom
   for (const file of pending) {
     const name = file.replace(/\.up\.sql$/, '');
     console.log(`applying ${name}...`);
-    const sql = readFileSync(join(migrationsDir, file), 'utf8');
+    const sql = readFileSync(join(dir, file), 'utf8');
     await applyMigrationSql(db, sql, 'INSERT INTO schema_migrations (name, checksum) VALUES ($1, $2)', [name, checksumOf(sql)]);
   }
   console.log(`applied ${pending.length} migration(s).`);
 }
 
-async function down(steps: number): Promise<void> {
-  assertDownMigrationsExist();
-  await ensureTrackingTable();
-  const { rows } = await pool.query('SELECT name FROM schema_migrations ORDER BY applied_at DESC LIMIT $1', [steps]);
+// `down [steps]`: omitted means 1; anything else must be a positive integer.
+// Parsed before any DB work so a bad argument never reaches the LIMIT clause.
+export function parseSteps(arg?: string): number {
+  if (arg === undefined) return 1;
+  const steps = Number(arg);
+  if (!/^\d+$/.test(arg) || !Number.isSafeInteger(steps) || steps < 1) {
+    throw new Error(`invalid steps "${arg}" — expected a positive integer`);
+  }
+  return steps;
+}
+
+export async function down(steps: number, db: Pool = pool, dir: string = MIGRATIONS_DIR): Promise<void> {
+  assertDownMigrationsExist(dir);
+  await ensureTrackingTable(db);
+  // applied_at can tie (backfilled rows, several migrations in one run), so
+  // break ties by name: migration names are zero-padded and unique, so this is
+  // the reverse of apply order.
+  const { rows } = await db.query('SELECT name FROM schema_migrations ORDER BY applied_at DESC, name DESC LIMIT $1', [steps]);
 
   if (rows.length === 0) {
     console.log('nothing to revert.');
@@ -216,13 +212,13 @@ async function down(steps: number): Promise<void> {
   }
 
   for (const { name } of rows) {
-    const downFile = join(MIGRATIONS_DIR, `${name}.down.sql`);
+    const downFile = join(dir, `${name}.down.sql`);
     if (!existsSync(downFile)) {
       throw new Error(`no down-migration found for ${name} (expected ${downFile}) — refusing to leave the tracking table out of sync`);
     }
     console.log(`reverting ${name}...`);
     const sql = readFileSync(downFile, 'utf8');
-    await applyMigrationSql(pool, sql, 'DELETE FROM schema_migrations WHERE name = $1', [name]);
+    await applyMigrationSql(db, sql, 'DELETE FROM schema_migrations WHERE name = $1', [name]);
   }
   console.log(`reverted ${rows.length} migration(s).`);
 }
@@ -232,7 +228,15 @@ async function main(): Promise<void> {
   if (cmd === 'up') {
     await up();
   } else if (cmd === 'down') {
-    await down(arg ? Number(arg) : 1);
+    let steps: number;
+    try {
+      steps = parseSteps(arg);
+    } catch (err) {
+      console.error(`${(err as Error).message}\nusage: ts-node db/migrate.ts down [steps]`);
+      process.exitCode = 1;
+      return;
+    }
+    await down(steps);
   } else if (cmd === 'check') {
     // No database needed: CI runs this before `up` so a duplicate prefix
     // fails the build with a clear message instead of a confusing apply order.
