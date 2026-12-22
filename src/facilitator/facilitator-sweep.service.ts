@@ -21,6 +21,7 @@ import { NETWORK_PASSPHRASE, RPC_URL } from '../common/stellar-network';
 import { USDC_SAC_ID, TREASURY_CONTRACT_ID } from '../common/stellar-network';
 import { toStroops, fromStroops } from '../common/money-rules';
 import { parseMinBalanceEnv } from '../common/env-amount';
+import { runCronJob } from '../observability/cron-job';
 
 // USDC's SAC (SEP-41 token contract) on testnet -- same address
 // admin-treasury.service.ts and @x402/stellar's own ExactStellarScheme use.
@@ -101,25 +102,25 @@ export class FacilitatorSweepService implements OnModuleInit {
       return;
     }
 
-    const client = await pool.connect();
-    try {
-      const { rows } = await client.query<{ locked: boolean }>('SELECT pg_try_advisory_lock($1) AS locked', [
-        SWEEP_LOCK_KEY,
-      ]);
-      if (!rows[0].locked) {
-        // Another sweep -- or another api replica -- is already running.
-        return;
-      }
+    await runCronJob('facilitator-sweep', this.logger, async () => {
+      const client = await pool.connect();
       try {
-        await this.doSweep(minStroops);
+        const { rows } = await client.query<{ locked: boolean }>('SELECT pg_try_advisory_lock($1) AS locked', [
+          SWEEP_LOCK_KEY,
+        ]);
+        if (!rows[0].locked) {
+          // Another sweep -- or another api replica -- is already running.
+          return;
+        }
+        try {
+          await this.doSweep(Number(minUsdcRaw));
+        } finally {
+          await client.query('SELECT pg_advisory_unlock($1)', [SWEEP_LOCK_KEY]);
+        }
       } finally {
-        await client.query('SELECT pg_advisory_unlock($1)', [SWEEP_LOCK_KEY]);
+        client.release();
       }
-    } catch (err) {
-      this.logger.error(`sweep failed: ${err}`);
-    } finally {
-      client.release();
-    }
+    });
   }
 
   private async doSweep(minStroops: bigint): Promise<void> {
@@ -143,12 +144,21 @@ export class FacilitatorSweepService implements OnModuleInit {
     }
     const sweepUsdc = fromStroops(sweepStroops);
 
-    // Submit first, then record spend only once the transfer is known to
-    // have succeeded. Recording before submission meant a failed/timed-out
-    // transfer still consumed real cap budget for money that never moved,
-    // eventually halting all sweeps under sustained RPC flakiness. The cap
-    // check still runs (and can still halt) -- it just runs against the
-    // amount we're about to move, and only counts it if it actually moved.
+    // Gate the transfer on the spend guard *before* moving any money: a
+    // halted facilitator or a sweep that would exceed the daily cap must
+    // never submit a transfer. assertCanSpend only checks (halt + cap) and
+    // records nothing, so a failed transfer still consumes no cap budget
+    // (#82); recordSpend runs only after a confirmed transfer.
+    try {
+      await this.spendGuard.assertCanSpend(parseFloat(sweepUsdc));
+    } catch (err) {
+      if (err instanceof FacilitatorHalted || err instanceof FacilitatorSpendCapExceeded) {
+        this.logger.warn(`sweep refused by spend guard before submission: ${err.message}`);
+        return;
+      }
+      throw err;
+    }
+
     const result = await this.submitTransfer(signer.address, sweepStroops);
     if (!result.success) {
       this.logger.error(`sweep transfer failed: ${result.errorReason}`);
@@ -156,7 +166,7 @@ export class FacilitatorSweepService implements OnModuleInit {
     }
 
     try {
-      await this.spendGuard.checkAndRecordSpend(parseFloat(sweepUsdc), 'sweep', TREASURY_CONTRACT_ID);
+      await this.spendGuard.recordSpend(parseFloat(sweepUsdc), 'sweep', TREASURY_CONTRACT_ID);
     } catch (err) {
       if (err instanceof FacilitatorHalted || err instanceof FacilitatorSpendCapExceeded) {
         // The transfer already landed, so the money moved regardless -- log

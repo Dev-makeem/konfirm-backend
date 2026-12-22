@@ -74,4 +74,14 @@ export function parseMinBalanceEnv(
     throw new RangeError(`${name} is not a valid non-negative decimal amount: ${JSON.stringify(raw)}`);
   }
   return toStroops(value);
+// Fail fast at boot if PLATFORM_FEE_FLOOR is set to something toStroops()
+// cannot parse, instead of 500ing every checkout and link preview at runtime.
+export function assertPlatformFeeFloorValid(env: NodeJS.ProcessEnv = process.env): void {
+  const value = platformFeeFloor(env);
+  try {
+    toStroops(value);
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    throw new Error(`Invalid PLATFORM_FEE_FLOOR=${JSON.stringify(env.PLATFORM_FEE_FLOOR)}: ${detail}`);
+  }
 }

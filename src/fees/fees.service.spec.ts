@@ -176,7 +176,6 @@ describe('fee settlements (Postgres)', () => {
       );
       expect(claimed.rows[0].n).toBe(2);
     });
-  });
 
   describe('disputeSettlement()', () => {
     it('returns 409 and confirms the settlement when the tx already landed on-chain', async () => {
@@ -223,6 +222,45 @@ describe('fee settlements (Postgres)', () => {
       expect(state.status).toBe('confirmed');
       expect(state.confirmed_at).not.toBeNull();
       expect(state.fee_status).toBe('paid');
+    it('rejects a partial selection while a different settlement is pending', async () => {
+      const fees = new FeesService();
+      const { merchantId, settlementId } = await seedClaimedSettlement();
+
+      await expect(
+        fees.createSettlement(merchantId),
+      ).rejects.toBeInstanceOf(ConflictException);
+      expect(settlementId).toBeTruthy();
+    });
+  });
+
+  describe('sweepPending()', () => {
+    it('isolates a per-row Horizon error and still confirms later settlements', async () => {
+      const fees = new FeesService();
+      const first = await seedClaimedSettlement();
+      const second = await seedClaimedSettlement();
+
+      const lookup = jest.spyOn(fees as any, 'lookup');
+      lookup.mockImplementation(async (txHash: string) => {
+        if (txHash === first.settlementId.replace(/-/g, '')) {
+          const err: any = new Error('Horizon unavailable');
+          err.response = { status: 503 };
+          throw err;
+        }
+        return { successful: true };
+      });
+
+      const result = await fees.sweepPending();
+
+      expect(result.errored).toBeGreaterThanOrEqual(1);
+      expect(result.confirmed).toBeGreaterThanOrEqual(1);
+
+      const secondState = await stateOf(second.settlementId, second.paymentId);
+      expect(secondState.status).toBe('confirmed');
+      expect(secondState.fee_status).toBe('settled');
+
+      const firstState = await stateOf(first.settlementId, first.paymentId);
+      expect(firstState.status).toBe('pending');
+      expect(firstState.fee_status).toBe('claimed');
     });
   });
 });
