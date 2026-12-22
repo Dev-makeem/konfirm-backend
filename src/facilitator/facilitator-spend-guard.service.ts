@@ -1,6 +1,15 @@
 import { Injectable, Logger, OnModuleInit } from '@nestjs/common';
 import type { PoolClient } from 'pg';
 import { pool } from '../db/pool';
+import type { AuditHook } from '../admin/admin-actions.service';
+
+type ResumeResult = {
+  haltedAt: string | null;
+  haltReason: string | null;
+  capUsdc: number;
+  capConfigError: string | null;
+  spentTodayUsdc: number;
+};
 
 const HALT_KEY = 'halted_at';
 const HALT_REASON_KEY = 'halt_reason';
@@ -234,5 +243,100 @@ export class FacilitatorSpendGuardService implements OnModuleInit {
        ON CONFLICT (key) DO UPDATE SET value = $2, updated_at = NOW()`,
       [CAP_OVERRIDE_KEY, String(capUsdc)],
     );
+  }
+  /** Persists a DB-backed daily cap override so the cap can be tuned from
+   * the admin UI without an env-var change and redeploy. */
+  // `audit` runs in the same transaction as the write so the admin audit row
+  // and the cap change commit or roll back together (#529).
+  async setDailyCap(capUsdc: number, audit?: AuditHook<{ capUsdc: number }>): Promise<void> {
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      await client.query(
+        `INSERT INTO facilitator_state (key, value) VALUES ($1, $2)
+         ON CONFLICT (key) DO UPDATE SET value = $2, updated_at = NOW()`,
+        [CAP_OVERRIDE_KEY, String(capUsdc)],
+      );
+      if (audit) await audit(client, { capUsdc });
+      await client.query('COMMIT');
+    } catch (err) {
+      await client.query('ROLLBACK');
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
+
+  async status(): Promise<{
+    halted: boolean;
+    haltedAt: string | null;
+    haltReason: string | null;
+    spentTodayUsdc: number;
+    capUsdc: number;
+    capConfigError: string | null;
+  }> {
+    const [haltedAt, reason, capOverride, spend] = await Promise.all([
+      pool.query<{ value: string }>('SELECT value FROM facilitator_state WHERE key = $1', [HALT_KEY]),
+      pool.query<{ value: string }>('SELECT value FROM facilitator_state WHERE key = $1', [HALT_REASON_KEY]),
+      pool.query<{ value: string }>('SELECT value FROM facilitator_state WHERE key = $1', [CAP_OVERRIDE_KEY]),
+      pool.query<{ total: string }>(
+        `SELECT COALESCE(SUM(amount_usdc), 0) AS total FROM facilitator_spend_log WHERE created_at >= date_trunc('day', NOW())`,
+      ),
+    ]);
+    const cap = resolveDailyCapConfig(capOverride.rows[0]?.value);
+    return {
+      halted: haltedAt.rows.length > 0,
+      haltedAt: haltedAt.rows[0]?.value ?? null,
+      haltReason: reason.rows[0]?.value ?? null,
+      spentTodayUsdc: Number(spend.rows[0].total),
+      capUsdc: cap.capUsdc,
+      capConfigError: cap.configError,
+    };
+  }
+
+  /** Explicit admin action only -- see the module comment for why this
+   * never clears itself. */
+  async resume(audit?: AuditHook<ResumeResult>): Promise<ResumeResult> {
+    // Clears the halt flag only -- the day's spend log is deliberately left
+    // intact, so resuming after a breach does not hand back a fresh cap.
+    // RETURNING captures exactly what this DELETE cleared, so the caller can
+    // put it in the audit log -- otherwise the halt reason is gone for good.
+    // `audit` runs inside this same transaction so the audit row commits or
+    // rolls back with the resume (#529).
+    const client = await pool.connect();
+    let transactionOpen = false;
+    try {
+      await client.query('BEGIN');
+      transactionOpen = true;
+      const cleared = await client.query<{ key: string; value: string }>(
+        'DELETE FROM facilitator_state WHERE key IN ($1, $2) RETURNING key, value',
+        [HALT_KEY, HALT_REASON_KEY],
+      );
+      const capOverride = await client.query<{ value: string }>('SELECT value FROM facilitator_state WHERE key = $1', [
+        CAP_OVERRIDE_KEY,
+      ]);
+      const spend = await client.query<{ total: string }>(
+        `SELECT COALESCE(SUM(amount_usdc), 0) AS total FROM facilitator_spend_log WHERE created_at >= date_trunc('day', NOW())`,
+      );
+
+      const byKey = new Map(cleared.rows.map((r) => [r.key, r.value]));
+      const cap = resolveDailyCapConfig(capOverride.rows[0]?.value);
+      const result: ResumeResult = {
+        haltedAt: byKey.get(HALT_KEY) ?? null,
+        haltReason: byKey.get(HALT_REASON_KEY) ?? null,
+        capUsdc: cap.capUsdc,
+        capConfigError: cap.configError,
+        spentTodayUsdc: Number(spend.rows[0].total),
+      };
+      if (audit) await audit(client, result);
+      await client.query('COMMIT');
+      transactionOpen = false;
+      return result;
+    } catch (err) {
+      if (transactionOpen) await client.query('ROLLBACK').catch(() => undefined);
+      throw err;
+    } finally {
+      client.release();
+    }
   }
 }
