@@ -1,4 +1,6 @@
 import * as Sentry from '@sentry/node';
+import type { ErrorEvent } from '@sentry/node';
+import { redactTokenFromUrl } from './pino-serializers';
 import type { Breadcrumb, ErrorEvent } from '@sentry/node';
 
 // Mirrors @sentry/core's `Context` type (not re-exported by @sentry/node):
@@ -99,6 +101,19 @@ export function scrubEvent(event: ErrorEvent): ErrorEvent {
     event.contexts = contexts;
   }
   if (event.request) {
+    delete event.request.query_string;
+    if (typeof event.request.url === 'string') {
+      event.request.url = redactTokenFromUrl(event.request.url);
+    }
+    if (event.request.headers) {
+      const headers = { ...event.request.headers };
+      for (const key of Object.keys(headers)) {
+        if (key.toLowerCase() === 'x-anchor-token') {
+          headers[key] = '[redacted]';
+        }
+      }
+      event.request.headers = headers;
+    }
     event.request = scrubRequest(event.request);
   }
   return event;
