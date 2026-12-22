@@ -2,6 +2,7 @@ import { Inject, Injectable, Logger, NotFoundException } from '@nestjs/common';
 import { pool } from '../db/pool';
 import { MAILER, Mailer, paymentConfirmedMail, paymentHeldMail } from '../mail/mailer';
 import { WebhooksService } from '../webhooks/webhooks.service';
+import type { AuditHook } from './admin-actions.service';
 
 @Injectable()
 export class AdminPaymentsService {
@@ -33,7 +34,11 @@ export class AdminPaymentsService {
     return rows;
   }
 
-  async setStatus(id: string, status: 'paid' | 'held' | 'disputed' | 'voided') {
+  async setStatus(
+    id: string,
+    status: 'paid' | 'held' | 'disputed' | 'voided',
+    audit?: AuditHook<{ payment: Record<string, unknown>; previous: string }>,
+  ) {
     // The status update and the referral claw-back commit together, so a
     // failure in the claw-back can never leave the payment moved without
     // the reward revoked (mirrors AdminAuthService.changePassword).
@@ -76,6 +81,8 @@ export class AdminPaymentsService {
         );
       }
 
+      const result = { payment, previous: previous as string };
+      if (audit) await audit(client, result);
       await client.query('COMMIT');
       if (status !== previous) {
         await this.webhooks.enqueuePaymentEvent(id, status);
@@ -85,6 +92,7 @@ export class AdminPaymentsService {
         );
       }
       return { payment, previous: previous as string };
+      return result;
     } catch (err) {
       await client.query('ROLLBACK');
       throw err;
