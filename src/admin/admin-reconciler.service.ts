@@ -1,5 +1,6 @@
 import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
 import { pool } from '../db/pool';
+import type { AuditHook } from './admin-actions.service';
 
 // docs/RUNBOOK.md §4's most important rule, now enforced in code instead of
 // left as tribal knowledge: "never manually set-cursor forward past
@@ -17,11 +18,24 @@ function assertNotForward(current: string, target: string): void {
   }
 }
 
+// `watch-all` (the production entrypoint) stores one row per merchant under
+// `cursor:<merchant_id>` (reconciler/src/store.rs). The legacy single `'cursor'`
+// row is only read by the old single-merchant `watch` command, so this service
+// works exclusively on per-merchant rows.
+const MERCHANT_CURSOR_KEY_PREFIX = 'cursor:';
+
 @Injectable()
 export class AdminReconcilerService {
   async status() {
-    const { rows } = await pool.query(`SELECT value, updated_at FROM reconciler_state WHERE key = 'cursor'`);
-    return rows[0] ?? { value: null, updated_at: null };
+    const { rows } = await pool.query(
+      `SELECT key, value, updated_at FROM reconciler_state WHERE key LIKE 'cursor:%' ORDER BY key`,
+    );
+    return rows.map((row) => ({
+      merchant_id: String(row.key).slice(MERCHANT_CURSOR_KEY_PREFIX.length),
+      key: row.key,
+      value: row.value,
+      updated_at: row.updated_at,
+    }));
   }
 
   async rewind(target: string) {
@@ -47,5 +61,45 @@ export class AdminReconcilerService {
     } finally {
       client.release();
     }
+  // The audit hook runs in the same transaction as the cursor update so the
+  // audit row and the rewind commit or roll back together (#529).
+  async rewind(target: string, audit?: AuditHook<{ previous: string; value: string; updated_at: Date }>) {
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      const { rows } = await client.query(`SELECT value FROM reconciler_state WHERE key = 'cursor'`);
+      const current = rows[0]?.value ?? 'now';
+      assertNotForward(current, target);
+
+      const { rows: updated } = await client.query(
+        `UPDATE reconciler_state SET value = $1, updated_at = NOW() WHERE key = 'cursor' RETURNING value, updated_at`,
+        [target],
+      );
+      const result = { previous: current, ...updated[0] };
+      if (audit) await audit(client, result);
+      await client.query('COMMIT');
+      return result;
+    } catch (err) {
+      await client.query('ROLLBACK');
+      throw err;
+    } finally {
+      client.release();
+    }
+  async rewind(merchantId: string, target: string) {
+    const key = `${MERCHANT_CURSOR_KEY_PREFIX}${merchantId}`;
+    const { rows } = await pool.query(`SELECT value FROM reconciler_state WHERE key = $1`, [key]);
+    const current = rows[0]?.value ?? 'now';
+    assertNotForward(current, target);
+
+    // Upsert, not UPDATE: a plain UPDATE on a missing row matches nothing and
+    // would report success while changing nothing — the exact silent failure
+    // this endpoint was meant to prevent.
+    const { rows: updated } = await pool.query(
+      `INSERT INTO reconciler_state (key, value, updated_at) VALUES ($1, $2, NOW())
+       ON CONFLICT (key) DO UPDATE SET value = excluded.value, updated_at = NOW()
+       RETURNING value, updated_at`,
+      [key, target],
+    );
+    return { merchant_id: merchantId, key, previous: current, ...updated[0] };
   }
 }

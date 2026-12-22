@@ -2,6 +2,7 @@ import { Inject, Injectable, Logger } from '@nestjs/common';
 import { Cron } from '@nestjs/schedule';
 import { pool } from '../db/pool';
 import { MAILER, Mailer } from '../mail/mailer';
+import { runCronJob } from '../observability/cron-job';
 
 // ---------------------------------------------------------------------------
 // Referral reward constants
@@ -72,16 +73,15 @@ const MAX_REFERRAL_REWARDS_PER_REFERRER = 5;
 //   - This service never populates `merchants.reward_qualifying_payment_id`
 //     or `merchants.reward_granted_at`, so the index above has nothing to
 //     match against.
-//   - `AdminPaymentsService.updateStatus()`'s claw-back attempt queries a
-//     `referral_rewards` table that does not exist in any migration (likely
-//     meant to update `merchants` using the columns migration 025 actually
-//     created) — that query will fail at runtime the first time a payment
-//     is disputed/refunded, not at compile time (it's a raw SQL string).
-// Until someone wires the merchant-side columns from this sweep and fixes
-// the admin-side table reference, a referrer keeps their reward even after
-// the qualifying payment is reversed. Flagged, not fixed, here — fixing it
-// means deciding how `merchants.reward_qualifying_payment_id` should behave
-// when a referrer earns multiple stacked rewards (the column is singular),
+//   - `AdminPaymentsService.setStatus()`'s claw-back targets the real
+//     `merchants.reward_*` columns (see src/admin/admin-payments.service.ts),
+//     but because this sweep never sets `reward_qualifying_payment_id`, its
+//     WHERE clause matches nothing, so the claw-back is currently a no-op.
+// Until this sweep wires the merchant-side columns, a referrer keeps their
+// reward even after the qualifying payment is reversed. Not wired here:
+// doing so means deciding how `merchants.reward_qualifying_payment_id`
+// should behave when a referrer earns multiple stacked rewards (the column
+// is singular), which is a product decision, not a mechanical restoration.
 // which is a product decision, not a mechanical restoration.
 
 // Triggers only on the referred merchant's real activation (a genuine paid
@@ -103,7 +103,7 @@ export class ReferralRewardsService {
 
   @Cron('*/5 * * * *')
   async sweep(): Promise<void> {
-    try {
+    await runCronJob('referral-rewards-sweep', this.logger, async () => {
       // Step 1 — Atomic claim.
       //
       // Only a referral row that:
@@ -173,9 +173,7 @@ export class ReferralRewardsService {
         }
         if (granted) await this.notifyReferrer(granted.referrerId, granted.reward);
       }
-    } catch (err) {
-      this.logger.error(`referral rewards sweep failed: ${err}`);
-    }
+    });
   }
 
   private async grantReward(referrerId: string, referralId: string, db: Queryable = pool): Promise<RewardOutcome | null> {
