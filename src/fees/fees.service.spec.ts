@@ -177,6 +177,51 @@ describe('fee settlements (Postgres)', () => {
       expect(claimed.rows[0].n).toBe(2);
     });
 
+  describe('disputeSettlement()', () => {
+    it('returns 409 and confirms the settlement when the tx already landed on-chain', async () => {
+      const fees = new FeesService();
+      const { settlementId, paymentId } = await seedClaimedSettlement();
+      const { rows } = await pool.query('SELECT tx_hash FROM fee_settlements WHERE id = $1', [settlementId]);
+      const txHash = rows[0].tx_hash;
+
+      jest.spyOn((fees as any).horizon, 'transactions').mockReturnValue({
+        transaction: () => ({
+          call: async () => ({ successful: true, hash: txHash, ledger_attr: 1 }),
+        }),
+      } as any);
+
+      await expect(fees.disputeSettlement(settlementId)).rejects.toBeInstanceOf(ConflictException);
+
+      const state = await stateOf(settlementId, paymentId);
+      expect(state.status).toBe('confirmed');
+      expect(state.confirmed_at).not.toBeNull();
+      expect(state.fee_status).toBe('paid');
+    });
+  });
+
+  describe('sweepPendingLocked()', () => {
+    it('reconciles a disputed settlement whose tx landed before expiry', async () => {
+      const fees = new FeesService();
+      const { settlementId, paymentId } = await seedClaimedSettlement();
+      const { rows } = await pool.query('SELECT tx_hash FROM fee_settlements WHERE id = $1', [settlementId]);
+      const txHash = rows[0].tx_hash;
+
+      // Simulate a dispute that released the payment back to owed.
+      await pool.query(`UPDATE fee_settlements SET status = 'disputed' WHERE id = $1`, [settlementId]);
+      await pool.query(`UPDATE payments SET fee_status = 'owed', fee_settlement_id = NULL WHERE id = $1`, [paymentId]);
+
+      jest.spyOn((fees as any).horizon, 'transactions').mockReturnValue({
+        transaction: () => ({
+          call: async () => ({ successful: true, hash: txHash, ledger_attr: 1 }),
+        }),
+      } as any);
+
+      await (fees as any).sweepPendingLocked();
+
+      const state = await stateOf(settlementId, paymentId);
+      expect(state.status).toBe('confirmed');
+      expect(state.confirmed_at).not.toBeNull();
+      expect(state.fee_status).toBe('paid');
     it('rejects a partial selection while a different settlement is pending', async () => {
       const fees = new FeesService();
       const { merchantId, settlementId } = await seedClaimedSettlement();

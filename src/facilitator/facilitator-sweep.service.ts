@@ -1,5 +1,5 @@
 /// <reference path="../common/stellar-sdk-contract.d.ts" />
-import { Injectable, Logger } from '@nestjs/common';
+import { Injectable, Logger, OnModuleInit } from '@nestjs/common';
 import { Cron } from '@nestjs/schedule';
 import {
   Account,
@@ -20,6 +20,7 @@ import { FacilitatorSpendGuardService, FacilitatorHalted, FacilitatorSpendCapExc
 import { NETWORK_PASSPHRASE, RPC_URL } from '../common/stellar-network';
 import { USDC_SAC_ID, TREASURY_CONTRACT_ID } from '../common/stellar-network';
 import { toStroops, fromStroops } from '../common/money-rules';
+import { parseMinBalanceEnv } from '../common/env-amount';
 import { runCronJob } from '../observability/cron-job';
 
 // USDC's SAC (SEP-41 token contract) on testnet -- same address
@@ -67,10 +68,19 @@ function getUsdcClient(publicKey: string): Promise<Client & SacTokenContract> {
  * already hit once, for no benefit here.
  */
 @Injectable()
-export class FacilitatorSweepService {
+export class FacilitatorSweepService implements OnModuleInit {
   private readonly logger = new Logger(FacilitatorSweepService.name);
 
   constructor(private readonly spendGuard: FacilitatorSpendGuardService) {}
+
+  onModuleInit(): void {
+    const raw = process.env.FACILITATOR_SWEEP_MIN_USDC_BALANCE;
+    if (raw !== undefined && parseMinBalanceEnv('FACILITATOR_SWEEP_MIN_USDC_BALANCE') === null) {
+      this.logger.error(
+        `FACILITATOR_SWEEP_MIN_USDC_BALANCE is set but invalid (${JSON.stringify(raw)}) -- sweeps will be skipped`,
+      );
+    }
+  }
 
   @Cron('*/30 * * * *')
   async sweep(): Promise<void> {
@@ -82,6 +92,13 @@ export class FacilitatorSweepService {
     const minUsdcRaw = process.env.FACILITATOR_SWEEP_MIN_USDC_BALANCE;
     if (minUsdcRaw === undefined) {
       this.logger.debug('FACILITATOR_SWEEP_MIN_USDC_BALANCE not set -- skipping sweep');
+      return;
+    }
+    const minStroops = parseMinBalanceEnv('FACILITATOR_SWEEP_MIN_USDC_BALANCE');
+    if (minStroops === null) {
+      this.logger.error(
+        `FACILITATOR_SWEEP_MIN_USDC_BALANCE is invalid (${JSON.stringify(minUsdcRaw)}) -- skipping sweep`,
+      );
       return;
     }
 
@@ -106,7 +123,7 @@ export class FacilitatorSweepService {
     });
   }
 
-  private async doSweep(minUsdc: number): Promise<void> {
+  private async doSweep(minStroops: bigint): Promise<void> {
     const signer = await getFacilitatorSigner();
 
     let balanceStroops: bigint;
@@ -121,7 +138,6 @@ export class FacilitatorSweepService {
       return;
     }
 
-    const minStroops = toStroops(minUsdc.toFixed(7));
     const sweepStroops = balanceStroops - minStroops;
     if (sweepStroops <= 0n) {
       return;
