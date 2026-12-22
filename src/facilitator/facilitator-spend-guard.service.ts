@@ -97,11 +97,14 @@ export class FacilitatorSpendGuardService implements OnModuleInit {
     if (configError) this.logger.error(`facilitator spend cap misconfigured: ${configError}`);
   }
 
-  async checkAndRecordSpend(amountUsdc: number, operation: string, reference?: string): Promise<void> {
-    // Defense at this function's own boundary: a negative or NaN amount would
-    // silently lower the recorded daily total and undermine the cap.
+  /**
+   * Gate that must run BEFORE any transfer is submitted. Takes the advisory
+   * lock, checks the halt flag and the daily cap, and inserts nothing -- so a
+   * halted facilitator or an over-cap sweep is refused before funds move.
+   */
+  async assertCanSpend(amountUsdc: number, operation = 'transfer', reference?: string): Promise<void> {
     if (!Number.isFinite(amountUsdc) || amountUsdc < 0) {
-      throw new Error(`checkAndRecordSpend: invalid amountUsdc ${amountUsdc}`);
+      throw new Error(`assertCanSpend: invalid amountUsdc ${amountUsdc}`);
     }
     const client = await pool.connect();
     let transactionOpen = false;
@@ -149,20 +152,71 @@ export class FacilitatorSpendGuardService implements OnModuleInit {
         );
       }
 
-      await client.query('INSERT INTO facilitator_spend_log (amount_usdc, operation, reference) VALUES ($1, $2, $3)', [
-        amountUsdc,
-        operation,
-        reference ?? null,
-      ]);
       await client.query('COMMIT');
       transactionOpen = false;
     } catch (err) {
       if (transactionOpen) await client.query('ROLLBACK').catch(() => undefined);
       if (err instanceof FacilitatorHalted || err instanceof FacilitatorSpendCapExceeded) throw err;
-      throw new Error(`facilitator spend guard: could not read or record spend state, refusing to sign (fail closed): ${err}`);
+      throw new Error(`facilitator spend guard: could not read spend state, refusing to sign (fail closed): ${err}`);
     } finally {
       client.release();
     }
+  }
+
+  /**
+   * Records a spend AFTER a confirmed transfer. Inserts the spend row and
+   * halts if the cap is now exceeded (e.g. a concurrent transfer slipped in
+   * between assertCanSpend and this call).
+   */
+  async recordSpend(amountUsdc: number, operation: string, reference?: string): Promise<void> {
+    if (!Number.isFinite(amountUsdc) || amountUsdc < 0) {
+      throw new Error(`recordSpend: invalid amountUsdc ${amountUsdc}`);
+    }
+    const client = await pool.connect();
+    let transactionOpen = false;
+    try {
+      await client.query('BEGIN');
+      transactionOpen = true;
+      await client.query('SELECT pg_advisory_xact_lock($1)', [SPEND_GUARD_LOCK_KEY]);
+
+      const [capResult, spendResult] = await Promise.all([
+        client.query<{ value: string }>('SELECT value FROM facilitator_state WHERE key = $1', [CAP_OVERRIDE_KEY]),
+        client.query<{ total: string }>(
+          `SELECT COALESCE(SUM(amount_usdc), 0) AS total FROM facilitator_spend_log WHERE created_at >= date_trunc('day', NOW())`,
+        ),
+      ]);
+
+      await client.query('INSERT INTO facilitator_spend_log (amount_usdc, operation, reference) VALUES ($1, $2, $3)', [
+        amountUsdc,
+        operation,
+        reference ?? null,
+      ]);
+
+      const spentToday = Number(spendResult.rows[0].total) + amountUsdc;
+      const { capUsdc: cap, configError } = resolveDailyCapConfig(capResult.rows[0]?.value);
+      if (configError) {
+        await this.halt(client, `cap misconfigured: ${configError}`);
+      } else if (spentToday > cap) {
+        await this.halt(
+          client,
+          `daily cap exceeded: recorded $${amountUsdc} (${operation}${reference ? ` ${reference}` : ''}) ` +
+            `bringing today's spend to $${spentToday} against a $${cap} cap`,
+        );
+      }
+
+      await client.query('COMMIT');
+      transactionOpen = false;
+    } catch (err) {
+      if (transactionOpen) await client.query('ROLLBACK').catch(() => undefined);
+      throw new Error(`facilitator spend guard: could not record spend state: ${err}`);
+    } finally {
+      client.release();
+    }
+  }
+
+  async checkAndRecordSpend(amountUsdc: number, operation: string, reference?: string): Promise<void> {
+    await this.assertCanSpend(amountUsdc, operation, reference);
+    await this.recordSpend(amountUsdc, operation, reference);
   }
 
   private async halt(client: PoolClient, reason: string): Promise<void> {
@@ -179,6 +233,17 @@ export class FacilitatorSpendGuardService implements OnModuleInit {
     );
   }
 
+  /** Persists a DB-backed daily cap override (admin UI). */
+  async setDailyCapOverride(capUsdc: number): Promise<void> {
+    if (!Number.isFinite(capUsdc) || capUsdc < 0) {
+      throw new Error(`setDailyCapOverride: invalid capUsdc ${capUsdc}`);
+    }
+    await pool.query(
+      `INSERT INTO facilitator_state (key, value) VALUES ($1, $2)
+       ON CONFLICT (key) DO UPDATE SET value = $2, updated_at = NOW()`,
+      [CAP_OVERRIDE_KEY, String(capUsdc)],
+    );
+  }
   /** Persists a DB-backed daily cap override so the cap can be tuned from
    * the admin UI without an env-var change and redeploy. */
   // `audit` runs in the same transaction as the write so the admin audit row
