@@ -3,6 +3,7 @@ import { Cron } from '@nestjs/schedule';
 import { MuxedAccount } from '@stellar/stellar-sdk';
 import { pool } from '../db/pool';
 import { MAILER, Mailer, paymentConfirmedMail } from '../mail/mailer';
+import { runCronJob } from '../observability/cron-job';
 import { PaymentAttestationService } from './payment-attestation.service';
 
 // Arbitrary but stable pg_advisory_lock key -- namespaced away from
@@ -77,25 +78,25 @@ export class PaymentAttestationSweeperService {
 
   @Cron('*/2 * * * *')
   async sweep(): Promise<void> {
-    const client = await pool.connect();
-    try {
-      const { rows } = await client.query<{ locked: boolean }>('SELECT pg_try_advisory_lock($1) AS locked', [
-        ATTESTATION_LOCK_KEY,
-      ]);
-      if (!rows[0].locked) {
-        // Another sweep -- or another api replica -- is already running.
-        return;
-      }
+    await runCronJob('payment-attestation-sweep', this.logger, async () => {
+      const client = await pool.connect();
       try {
-        await this.doSweep();
+        const { rows } = await client.query<{ locked: boolean }>('SELECT pg_try_advisory_lock($1) AS locked', [
+          ATTESTATION_LOCK_KEY,
+        ]);
+        if (!rows[0].locked) {
+          // Another sweep -- or another api replica -- is already running.
+          return;
+        }
+        try {
+          await this.doSweep();
+        } finally {
+          await client.query('SELECT pg_advisory_unlock($1)', [ATTESTATION_LOCK_KEY]);
+        }
       } finally {
-        await client.query('SELECT pg_advisory_unlock($1)', [ATTESTATION_LOCK_KEY]);
+        client.release();
       }
-    } catch (err) {
-      this.logger.error(`sweep failed: ${err}`);
-    } finally {
-      client.release();
-    }
+    });
   }
 
   // Reconciles on-chain voids back into Postgres: a payment that was voided
@@ -105,22 +106,22 @@ export class PaymentAttestationSweeperService {
   // the join key.
   @Cron('*/5 * * * *')
   async sweepVoids(): Promise<void> {
-    const client = await pool.connect();
-    try {
-      const { rows } = await client.query<{ locked: boolean }>('SELECT pg_try_advisory_lock($1) AS locked', [
-        VOID_LOCK_KEY,
-      ]);
-      if (!rows[0].locked) return;
+    await runCronJob('payment-void-sweep', this.logger, async () => {
+      const client = await pool.connect();
       try {
-        await this.doVoidSweep();
+        const { rows } = await client.query<{ locked: boolean }>('SELECT pg_try_advisory_lock($1) AS locked', [
+          VOID_LOCK_KEY,
+        ]);
+        if (!rows[0].locked) return;
+        try {
+          await this.doVoidSweep();
+        } finally {
+          await client.query('SELECT pg_advisory_unlock($1)', [VOID_LOCK_KEY]);
+        }
       } finally {
-        await client.query('SELECT pg_advisory_unlock($1)', [VOID_LOCK_KEY]);
+        client.release();
       }
-    } catch (err) {
-      this.logger.error(`void sweep failed: ${err}`);
-    } finally {
-      client.release();
-    }
+    });
   }
 
   private async doVoidSweep(): Promise<void> {
@@ -260,8 +261,13 @@ export class PaymentAttestationSweeperService {
 
   private async notifyConfirmed(paymentId: string): Promise<void> {
     try {
-      const { rows } = await pool.query<{ email: string | null; amount_usdc: string; asset_code: string }>(
-        `SELECT m.email, p.amount_usdc, p.asset_code
+      const { rows } = await pool.query<{
+        email: string | null;
+        amount_usdc: string;
+        asset_code: string;
+        fx_rate_to_usd: string | null;
+      }>(
+        `SELECT m.email, p.amount_usdc, p.asset_code, p.fx_rate_to_usd
          FROM payments p
          JOIN merchants m ON m.id = p.merchant_id
          WHERE p.id = $1`,
@@ -269,11 +275,15 @@ export class PaymentAttestationSweeperService {
       );
       const row = rows[0];
       if (!row?.email) return;
+      // For non-USDC payments the reconciler stores amount_usdc as the USD
+      // equivalent (fx_rate_to_usd is set), so label it USD rather than the
+      // paid asset -- the native amount isn't persisted to recover.
+      const isConverted = row.fx_rate_to_usd !== null;
       await this.mailer.send(
         paymentConfirmedMail({
           merchantEmail: row.email,
           amount: row.amount_usdc,
-          currency: row.asset_code,
+          currency: isConverted ? 'USD' : row.asset_code,
           reference: paymentId,
         }),
       );

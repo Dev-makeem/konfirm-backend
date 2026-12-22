@@ -34,6 +34,12 @@ const passwordResetSchema = z.object({
   reason: z.string().min(3).max(500),
 });
 
+export const removeTeamMemberSchema = z
+  .object({
+    reason: z.string().max(500).optional(),
+  })
+  .optional();
+
 const setMerchantStatusSchema = z.object({
   status: z.enum(['active', 'suspended']),
   reason: z.string().max(500).optional(),
@@ -60,6 +66,7 @@ const blockAddressSchema = z.object({
 });
 
 const rewindCursorSchema = z.object({
+  merchant_id: z.string().uuid(),
   cursor: z.string().min(1),
 });
 
@@ -325,10 +332,12 @@ export class AdminController {
     description:
       'Admin-level member removal — bypasses the owner-only and last-owner guards ' +
       'that the merchant-facing endpoint enforces. ' +
-      'Use this to revoke access to a compromised account. Logged to admin_actions.',
+      'Use this to revoke access to a compromised account. Logged to admin_actions ' +
+      "with the removed member's id, email and role; an optional reason is recorded too.",
   })
   @ApiParam({ name: 'id', description: 'Merchant UUID', type: 'string' })
   @ApiParam({ name: 'memberId', description: 'merchant_members UUID', type: 'string' })
+  @ApiBody(zodBody(removeTeamMemberSchema ?? z.object({}), 'Remove team member (optional reason)'))
   @ApiResponse({ status: 200, description: '{ ok: true }' })
   @ApiResponse({ status: 401, description: 'Not authenticated as admin.' })
   @ApiResponse({ status: 404, description: 'Merchant or member not found.' })
@@ -336,9 +345,38 @@ export class AdminController {
     @Param('id') merchantId: string,
     @Param('memberId') memberId: string,
     @Req() req: AuthedAdminRequest,
+    @Body(new ZodValidationPipe(removeTeamMemberSchema)) body: z.infer<typeof removeTeamMemberSchema> = {},
   ) {
-    await this.adminTeam.removeMember(merchantId, memberId);
-    await this.actions.log(req.admin.id, 'merchant.team.remove-member', 'merchant', merchantId, { memberId });
+    const removed = await this.adminTeam.removeMember(merchantId, memberId);
+    await this.actions.log(req.admin.id, 'merchant.team.remove-member', 'merchant', merchantId, {
+      memberId: removed.id,
+      email: removed.email,
+      role: removed.role,
+      ...(body?.reason !== undefined ? { reason: body.reason } : {}),
+    });
+    return { ok: true };
+  }
+
+  @Delete('merchants/:id/team/invites/:inviteId')
+  @HttpCode(200)
+  @ApiOperation({
+    summary: 'Revoke a pending team invite (admin)',
+    description:
+      'Cancels an open invite so its link can no longer be accepted. ' +
+      'Use this alongside member removal when a compromised owner has invited an attacker. Logged to admin_actions.',
+  })
+  @ApiParam({ name: 'id', description: 'Merchant UUID', type: 'string' })
+  @ApiParam({ name: 'inviteId', description: 'member_invites UUID', type: 'string' })
+  @ApiResponse({ status: 200, description: '{ ok: true }' })
+  @ApiResponse({ status: 401, description: 'Not authenticated as admin.' })
+  @ApiResponse({ status: 404, description: 'Invite not found, already accepted, revoked, or expired.' })
+  async adminRevokeTeamInvite(
+    @Param('id') merchantId: string,
+    @Param('inviteId') inviteId: string,
+    @Req() req: AuthedAdminRequest,
+  ) {
+    await this.adminTeam.revokeInvite(merchantId, inviteId);
+    await this.actions.log(req.admin.id, 'merchant.team.revoke-invite', 'merchant', merchantId, { inviteId });
     return { ok: true };
   }
 
@@ -495,9 +533,10 @@ export class AdminController {
   @Get('reconciler/status')
   @ApiOperation({
     summary: 'Get reconciler cursor status',
-    description: 'Returns the reconciler\'s current Horizon paging cursor and when it last moved.',
+    description:
+      'Returns one Horizon paging cursor per watched merchant (`watch-all` stores `cursor:<merchant_id>` rows) and when each last moved.',
   })
-  @ApiResponse({ status: 200, description: 'Reconciler status with cursor and last_moved_at.' })
+  @ApiResponse({ status: 200, description: 'Array of per-merchant cursors: merchant_id, key, value, updated_at.' })
   @ApiResponse({ status: 401, description: 'Not authenticated as admin.' })
   getReconcilerStatus() {
     return this.reconciler.status();
@@ -509,12 +548,13 @@ export class AdminController {
   @ApiOperation({
     summary: 'Rewind the reconciler cursor',
     description:
-      'Sets the reconciler\'s Horizon cursor to an earlier position. ' +
-      'Backward-only, enforced in code — moving forward past unprocessed payments would permanently skip real transactions. ' +
+      'Sets one merchant\'s Horizon cursor (`cursor:<merchant_id>`) to an earlier position. ' +
+      'Backward-only, enforced in code against that merchant\'s own row — moving forward past unprocessed payments would permanently skip real transactions. ' +
+      'A running watch task holds its cursor in memory, so restart the reconciler after a rewind for it to take effect. ' +
       'Does not add process-level coordination; if the reconciler is running, the same race as the CLI set-cursor still exists.',
   })
   @ApiBody(zodBody(rewindCursorSchema, 'Rewind cursor request'))
-  @ApiResponse({ status: 200, description: 'Previous and new cursor values.' })
+  @ApiResponse({ status: 200, description: 'Merchant id, cursor key, previous and new cursor values.' })
   @ApiResponse({ status: 400, description: 'Cursor would move forward — rejected.' })
   @ApiResponse({ status: 401, description: 'Not authenticated as admin.' })
   async rewindReconciler(
@@ -531,6 +571,13 @@ export class AdminController {
         client,
       ),
     );
+    const result = await this.reconciler.rewind(body.merchant_id, body.cursor);
+    await this.actions.log(req.admin.id, 'reconciler.rewind', 'reconciler_cursor', result.key, {
+      merchant_id: body.merchant_id,
+      previous: result.previous,
+      new: body.cursor,
+    });
+    return result;
   }
 
   // --- Withdrawal attempts ---
@@ -610,8 +657,12 @@ export class AdminController {
   })
   @ApiResponse({ status: 200, description: 'Per-token result with transaction hash or error reason.' })
   @ApiResponse({ status: 401, description: 'Not authenticated as admin.' })
-  allowlistChannelTokens() {
-    return this.blockchain.allowlistChannelTokens();
+  async allowlistChannelTokens(@Req() req: AuthedAdminRequest) {
+    const outcome = await this.blockchain.allowlistChannelTokens();
+    await this.actions.log(req.admin.id, 'channel.allowlist-tokens', 'contract', outcome.channelContractId, {
+      results: outcome.results,
+    });
+    return outcome;
   }
 
   // --- Notifications ---
@@ -697,11 +748,15 @@ export class AdminController {
   // --- Exchange rate ---
 
   @Get('exchange-rate/live')
-  @ApiOperation({ summary: 'Live exchange rates', description: 'Current XLM and EURC to USD rates used for fee math.' })
-  @ApiResponse({ status: 200, description: 'Live exchange rate object.' })
+  @ApiOperation({
+    summary: 'Live exchange rates',
+    description:
+      'Display-only live XLM/USDC and EURC/USDC mid rates from Horizon order books. Not used to convert payments.',
+  })
+  @ApiResponse({ status: 200, description: '{ xlm, eurc } live rate objects, each { rate, reachable }.' })
   @ApiResponse({ status: 401, description: 'Not authenticated as admin.' })
   getLiveExchangeRate() {
-    return this.exchangeRate.liveXlmUsdcRate();
+    return this.exchangeRate.liveRates();
   }
 
   @Get('exchange-rate/conversions')
