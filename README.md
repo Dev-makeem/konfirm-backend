@@ -150,14 +150,9 @@ DATABASE_URL=postgres://you@localhost:5432/konfirm_dev \
 
 | Command | Usage | Purpose |
 |---|---|---|
-| `seed-merchant` | `seed-merchant <stellar_address> <email> [name]` | Create/update a merchant row directly (bypasses signup — useful for scripted setup) |
-| `watch` | `watch <merchant_address> [max_polls=20] [interval_secs=3]` | Poll Horizon for new payments to one address and record confirmed ones (single-merchant, for local debugging) |
-| `watch-all` | `watch-all [interval_secs=3]` | Production's entrypoint: poll Horizon for every `active` merchant concurrently in one process, re-reading the merchants table every 60s to pick up newly active or suspended merchants |
-| `set-cursor` | `set-cursor <value\|'now'>` | Manually reset the legacy global `cursor` key that `watch` reads — a deliberate recovery/replay escape hatch, not a routine command |
-
-`watch-all` keeps each merchant's Horizon paging cursor in its own `reconciler_state` row, keyed `cursor:<merchant_id>`. A merchant with no row starts from `'now'`. For the one merchant named by `MERCHANT_STELLAR_ADDRESS`, if set, `watch-all` copies the legacy `cursor` value into its `cursor:<id>` key on startup, but only when that key doesn't exist yet. No other merchant inherits the legacy cursor, because Horizon paging tokens are real ledger positions and another merchant's progress would skip history.
-
-`set-cursor` only writes the legacy `cursor` key, so it affects `watch` alone. Under `watch-all` it has no effect.
+| `seed-merchant` | `seed-merchant <stellar_address> <email> [name] [--force]` | Create a merchant row directly (bypasses signup — useful for scripted setup). Exits with an error if a merchant with that email already exists. `--force` overwrites that merchant's payout address (logged at `warn` with the old and new address). Refuses to run when `NODE_ENV` or `RECONCILER_ENV` is `production` unless `--force` is passed. |
+| `watch` | `watch <merchant_address> [max_polls=20] [interval_secs=3]` | Poll Horizon for new payments to this address and record confirmed ones |
+| `set-cursor` | `set-cursor <value\|'now'>` | Manually reset the Horizon paging cursor — a deliberate recovery/replay escape hatch, not a routine command |
 
 `watch` keeps polling continuously — it only stops on hitting `max_polls` (default 20; the production Docker image defaults this to a very large number via `RECONCILER_MAX_POLLS`, see [Deployment](#deployment)) or a real error. It used to exit after its very first match (a "demo" convenience from early in this project's life); that behavior was removed once this was actually being deployed, since restarting the whole process — reconnecting to Postgres, re-resolving the merchant — after every single payment was real overhead a production reconciler shouldn't pay. For a long-running local session, still wrap it in a restart loop (`while true; do cargo run -- watch ...; done`) as a safety net against an unhandled error, same as production relies on the hosting platform's own restart-on-exit policy for the same reason.
 
@@ -266,7 +261,7 @@ This table lists every route in `src/admin/admin.controller.ts`, and every route
 | `GET` | `/admin/fee-revenue/daily` 🔐 | — | Daily fee revenue series |
 | `GET` | `/admin/users` 🔐 | — | Every payer address, with payment count and volume across all statuses |
 | `GET` | `/admin/wallets` 🔐 | — | Every address in the system with its roles (merchant, payer, blocked), in one directory |
-| `GET` | `/admin/exchange-rate/live` 🔐 | — | Current XLM and EURC to USD rates used for fee math |
+| `GET` | `/admin/exchange-rate/live` 🔐 | — | Display-only live XLM/USDC and EURC/USDC mid rates (`{ xlm, eurc }`); not used to convert payments |
 | `GET` | `/admin/exchange-rate/conversions` 🔐 | — | Rates applied to individual payments |
 | `GET` | `/admin/referrals` 🔐 | — | Referral attributions and reward status |
 | `GET` | `/admin/bazaar-listings` 🔐 | — | x402 Bazaar submissions awaiting review |
@@ -446,6 +441,10 @@ BACKUP_S3_BUCKET=my-bucket db/scripts/backup.sh konfirm_dev   # also uploads off
 db/scripts/restore.sh <dump_file|s3://bucket/key> <target_db>  # restores; refuses to clobber a non-empty DB without FORCE=1
 ```
 
+A restore is all-or-nothing: it runs in a single transaction, so if it fails partway (version mismatch,
+missing role or extension, disk full) the target database is left exactly as it was. On success it prints
+row counts for `merchants`, `payments`, and `schema_migrations` to verify the restore.
+
 | Variable | Required | Notes |
 |---|---|---|
 | `BACKUP_S3_BUCKET` | No | If set, `backup.sh` uploads the dump here (via the `aws` CLI) immediately after taking it, before any local pruning runs. If unset, behavior is unchanged from before — local-only, no AWS account needed for day-to-day dev use. |
@@ -458,7 +457,9 @@ restoring from the real off-machine copy is the same one command as restoring fr
 Locally, a daily backup still runs via cron (`crontab -l` to see it) at 03:00 — this is dev-machine
 scheduling only, not something checked into git; the production equivalent is a Railway Cron Job
 service (see [Deployment](#deployment)) running against the database's private connection string,
-never a host crontab. Both scripts have been run for real — restoring into a scratch database and
+never a host crontab. The production schedule is the `cronSchedule` in `db/scripts/railway.json`
+(`0 3 * * *`, UTC) — that file is the source of truth, so a recreated service gets the same schedule
+without relying on a dashboard setting. Both scripts have been run for real — restoring into a scratch database and
 diffing every table's row count against the original, not just checking that `pg_dump` exited zero.
 
 ## Rate limiting
@@ -613,7 +614,7 @@ one, not a generic template.
 - **QR payers' fees are settled by the merchant, not by the payer.** A merchant who never settles keeps a debt on their account. Enforcement is visibility and suspension, not an automatic block.
 - **Fees are collected only in USDC.** The treasury contract takes one token, so XLM and EURC fee balances accumulate unswept.
 
-- **Testnet only, and enforced.** `STELLAR_NETWORK=mainnet` is refused at boot. Horizon and RPC endpoints are configurable, but the USDC/EURC issuers, contract ids, USDC SAC id, and testnet anchor are still testnet values. The full list is in `src/common/stellar-network.ts`. Mainnet also needs a funded production USDC issuer, secrets in a real secrets manager, and HTTPS in front of the session cookie. Hot-key separation is in [docs/KEYS.md](docs/KEYS.md).
+- **Mainnet has never been run.** `STELLAR_NETWORK=mainnet` boots only when every required identifier is set explicitly and each one is a valid Stellar strkey; otherwise boot fails and names what is missing or invalid. Testnet defaults are never used on mainnet. The required list is in [docs/specs/06-mainnet.md](docs/specs/06-mainnet.md) and `src/common/stellar-network.ts`. Setting the variables makes the process start, which is not the same as the system working. Mainnet also needs a funded production USDC issuer, secrets in a real secrets manager, and HTTPS in front of the session cookie. Hot-key separation is in [docs/KEYS.md](docs/KEYS.md).
 - **XLM, USDC, and EURC.** All three resolve through `resolveAsset()` and get real fee/net USD math via the reconciler's live order-book conversion (see `reconciler/src/horizon.rs`'s `xlm_usdc_rate`/`eurc_usdc_rate`) — no other currency is wired up.
 - **SEP-7/QR compliance screening is after-the-fact, not preventive** — by the time the reconciler can check it, the payment has already landed on-chain. See [Compliance](#compliance) for the full design; this is an architectural ceiling of the SEP-7 flow itself, not something a code change on Konfirm's side can move earlier.
 - **`watch-all` runs every active merchant in one process**, so a crash or restart pauses all of them together. The shipped `reconciler/Dockerfile` still runs single-merchant `watch` for `MERCHANT_STELLAR_ADDRESS` until the Dockerfile entrypoint is switched (#487).
