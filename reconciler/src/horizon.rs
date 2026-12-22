@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
 use rust_decimal::Decimal;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::str::FromStr;
 
 // The /payments endpoint is misleadingly named — it actually returns every
@@ -15,13 +15,13 @@ use std::str::FromStr;
 // addresses because Freighter's wallet extension has open bugs decoding
 // muxed accounts in its own sign-confirmation UI (stellar/freighter#2841,
 // #2856, #2863); a plain destination + memo is universally supported.
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Debug, Deserialize, Serialize, Clone)]
 pub struct EmbeddedTransaction {
     pub memo: Option<String>,
     pub memo_type: Option<String>,
 }
 
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Debug, Deserialize, Serialize, Clone)]
 pub struct PaymentOp {
     pub id: String,
     pub paging_token: String,
@@ -326,6 +326,7 @@ mod test {
     // (e.g. an empty-book error, or a sign/decimal-place bug producing 0 or
     // something absurd).
     #[tokio::test]
+    #[ignore = "live testnet"]
     async fn xlm_usdc_rate_returns_a_real_positive_rate_from_live_testnet() {
         let client = HorizonClient::new("https://horizon-testnet.stellar.org");
         let rate = client
@@ -342,6 +343,7 @@ mod test {
     // liquidity is thin, hence the wide bound below rather than a tight
     // EUR/USD-realistic one).
     #[tokio::test]
+    #[ignore = "live testnet"]
     async fn eurc_usdc_rate_returns_a_real_positive_rate_from_live_testnet() {
         let client = HorizonClient::new("https://horizon-testnet.stellar.org");
         let rate = client
@@ -359,6 +361,7 @@ mod test {
     // transactions don't expire, so this is a stable fixture, same
     // reasoning as the channel netting engine's onchain_channel_id=1.
     #[tokio::test]
+    #[ignore = "live testnet"]
     async fn operations_for_transaction_returns_both_legs_of_a_real_fee_split_payment() {
         let client = HorizonClient::new("https://horizon-testnet.stellar.org");
         let ops = client
